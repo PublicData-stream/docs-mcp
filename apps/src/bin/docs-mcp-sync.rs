@@ -85,6 +85,36 @@ async fn main() -> Result<()> {
             return Err("Rustdoc acquisition requires the Sync scheduler".into());
         }
     }
+    if let [
+        command,
+        approval_flag,
+        approval,
+        manifest_flag,
+        manifest,
+        request_flag,
+        request,
+    ] = args.as_slice()
+        && command == "--validate-rust-sysroot"
+        && approval_flag == "--approval-file"
+        && manifest_flag == "--manifest-file"
+        && request_flag == "--request-id"
+    {
+        let request = request.parse::<uuid::Uuid>()?;
+        let (mut client, driver) = connect("gh_docs_migrate").await?;
+        let result = markdown::queue_sysroot(
+            &mut client,
+            std::path::Path::new(approval),
+            std::path::Path::new(manifest),
+            request,
+            control::fixture()?.is_some(),
+        )
+        .await;
+        drop(client);
+        driver.await?;
+        result?;
+        println!("{}", serde_json::json!({"job_id": request}));
+        return Ok(());
+    }
     if let [command, selector, value, rest @ ..] = args.as_slice()
         && matches!(
             (command.as_str(), selector.as_str()),

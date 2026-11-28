@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
 
-use super::github_docs::{REVIEW_BYTES, Review};
+use super::{
+    github_docs::{REVIEW_BYTES, Review},
+    sysroot,
+};
 
 const LEASE_SECONDS: i32 = 1800;
 const RETRIES: i32 = 3;
@@ -30,6 +33,8 @@ pub struct Job {
     pub build_identity: Option<Value>,
     pub lease_seconds: i32,
     pub(super) github_docs_review: Option<Review>,
+    pub(super) sysroot_review: Option<sysroot::Review>,
+    runner_fingerprint: Option<String>,
 }
 
 pub struct GitSnapshot {
@@ -137,9 +142,111 @@ pub async fn revoke(client: &Client, source: RepositoryId) -> Result<()> {
     Ok(())
 }
 
+/// A sysroot validation approval schedules only the explicitly named request.
+pub async fn queue_sysroot(
+    client: &mut Client,
+    approval_path: &Path,
+    review_path: &Path,
+    request: Uuid,
+    fixtures: bool,
+) -> Result<()> {
+    fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err("sysroot input exceeds byte limit".into());
+        }
+        Ok(bytes)
+    }
+    if request.is_nil() {
+        return Err("sysroot request ID must be a nonzero UUID".into());
+    }
+    let approval: Approval = serde_json::from_slice(&read(approval_path, 128 * 1024)?)?;
+    approval.validate()?;
+    let review: sysroot::Review =
+        serde_json::from_slice(&read(review_path, sysroot::REVIEW_BYTES)?)?;
+    review.validate(&approval, fixtures)?;
+    let (repository, reference, _) = approval
+        .input
+        .git_coordinates()
+        .ok_or("missing sysroot ref")?;
+    let repo = repository.parse::<RepositoryId>()?.uuid();
+    let source = approval.source_id.parse::<RepositoryId>()?.uuid();
+    let version = approval.policy_version;
+    let mut policy = serde_json::to_value(&approval)?;
+    policy["sysroot_review"] = serde_json::to_value(&review)?;
+
+    let tx = client.transaction().await?;
+    tx.execute(
+        "INSERT INTO git_catalog.markdown_approvals(source_id, policy_version, repository_id, ref_name, policy)
+         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        &[&source, &version, &repo, &reference.as_bytes(), &policy],
+    ).await?;
+    let row = tx
+        .query_one(
+            "SELECT policy_version, policy = $2::jsonb AS matches, revoked,
+                policy -> 'input' = $2::jsonb -> 'input' AS same_input
+         FROM git_catalog.markdown_approvals WHERE source_id = $1 FOR UPDATE",
+            &[&source, &policy],
+        )
+        .await?;
+    let previous: i64 = row.get("policy_version");
+    let revoked: bool = row.get("revoked");
+    let matches: bool = row.get("matches");
+    if let Some(old) = tx
+        .query_opt(
+            "SELECT source_id, policy_version FROM git_catalog.markdown_jobs WHERE job_id = $1",
+            &[&request],
+        )
+        .await?
+    {
+        if old.get::<_, Uuid>("source_id") != source
+            || old.get::<_, i64>("policy_version") != version
+            || !matches
+        {
+            return Err("sysroot request ID already belongs to a different approval".into());
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    if revoked || !matches {
+        if previous >= version || !row.get::<_, bool>("same_input") {
+            return Err("sysroot approval changed or was revoked; use a higher policy version for the same input".into());
+        }
+        tx.execute(
+            "UPDATE git_catalog.markdown_approvals SET policy_version = $2, policy = $3, revoked = false
+             WHERE source_id = $1", &[&source, &version, &policy],
+        ).await?;
+    }
+    let queued = tx.execute(
+        &format!("WITH {GIT_TIPS}
+         INSERT INTO git_catalog.markdown_jobs
+            (job_id,source_id,policy_version,repository_id,generation_id,commit_oid,git_policy_version,state)
+         SELECT $1, tip.source_id,$3,tip.repository_id,tip.generation_id,tip.peeled_commit,tip.policy_version,'queued'
+         FROM tips tip WHERE tip.source_id = $2 AND tip.object_format = 'sha1'
+            AND encode(tip.target_oid, 'hex') = $4 AND ($5 OR (tip.target_type = 'tag'
+               AND tip.canonical_identity IN ('https://github.com/rust-lang/rust','https://github.com/rust-lang/rust.git')))"),
+        &[&request, &source, &version, &review.tag_oid, &fixtures],
+    ).await?;
+    if queued != 1 {
+        return Err("approved sysroot Git generation is unavailable".into());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn status(client: &Client, source: RepositoryId, retry: bool) -> Result<Value> {
     let id = source.uuid();
     if retry {
+        if client.query_opt(
+            "SELECT 1 FROM git_catalog.markdown_approvals WHERE source_id = $1 AND policy ? 'sysroot_review'",
+            &[&id],
+        ).await?.is_some() {
+            return Err("queue a new request ID to rerun sysroot validation".into());
+        }
         client
             .execute(
                 "UPDATE git_catalog.markdown_approvals SET next_due = clock_timestamp()
@@ -156,10 +263,14 @@ pub async fn status(client: &Client, source: RepositoryId, retry: bool) -> Resul
     Ok(client.query_opt(
         "SELECT jsonb_build_object('source_id',a.source_id,'policy_version',a.policy_version::text,
             'revoked',a.revoked,'next_due',a.next_due,
-            'jobs',coalesce((SELECT jsonb_agg(to_jsonb(j)) FROM (
-                SELECT job_id, state, attempts, reason, generation_id::text, due, lease_until
+            'jobs',coalesce((SELECT jsonb_agg(CASE WHEN j.sysroot_validation IS NULL
+                          THEN to_jsonb(j) - 'sysroot_validation' ELSE to_jsonb(j) END) FROM (
+                SELECT job_id, state, attempts, reason, generation_id::text, due, lease_until,
+                    CASE WHEN reason = 'sysroot_artifacts_verified'
+                         THEN build_identity -> 'sysroot_validation' END AS sysroot_validation
                 FROM git_catalog.markdown_jobs WHERE source_id = a.source_id
-                ORDER BY job_id DESC LIMIT 10) j),'[]'))
+                 ORDER BY CASE WHEN a.policy ? 'sysroot_review' THEN due END DESC,
+                          job_id DESC LIMIT 10) j),'[]'))
          FROM git_catalog.markdown_approvals a WHERE a.source_id = $1",
         &[&id],
     ).await?.ok_or("Markdown source unavailable")?.get(0))
@@ -170,7 +281,7 @@ pub async fn status(client: &Client, source: RepositoryId, retry: bool) -> Resul
 const GIT_TIPS: &str = "
     tips AS MATERIALIZED (
         SELECT a.source_id, g.repository_id, g.generation_id, g.policy_version,
-               g.object_format, f.peeled_commit
+               g.object_format, g.canonical_identity, f.target_oid, f.target_type, f.peeled_commit
         FROM git_catalog.markdown_approvals a
         JOIN git_catalog.exploration_generations g ON g.repository_id = a.repository_id
         JOIN git_catalog.generation_refs f ON (f.repository_id, f.generation_id) = (g.repository_id, g.generation_id)
@@ -206,7 +317,7 @@ pub async fn schedule(client: &Client, fixtures: bool) -> Result<()> {
             tip.peeled_commit, tip.policy_version AS git_policy
          FROM git_catalog.markdown_approvals a LEFT JOIN tips tip USING (source_id)
          WHERE NOT a.revoked AND a.next_due <= clock_timestamp()
-            AND (a.policy #>> '{{input,kind}}' IN ('git_rustdoc','docsrs_rustdoc') OR $1
+            AND (a.policy #>> '{{input,kind}}' IN ('git_rustdoc','docsrs_rustdoc') OR ($1 AND NOT a.policy ? 'sysroot_review')
                  OR (a.policy #>> '{{input,kind}}' = 'github_docs' AND a.policy ? 'github_docs_review'))
             AND (a.repository_id IS NULL OR tip.generation_id IS NOT NULL)
             AND NOT EXISTS (SELECT FROM git_catalog.markdown_jobs j WHERE j.source_id = a.source_id
@@ -247,9 +358,14 @@ pub async fn claim(
     let fingerprint = runner.map(|(fingerprint, _)| fingerprint);
     let profile = runner
         .map(|(_, profile)| profile)
-        .filter(|profile| profile.github_docs());
+        .filter(|profile| profile.github_docs() || profile.sysroot());
     let profile_sha256 = profile.map(Profile::fingerprint).transpose()?;
-    let lease = if profile.is_some() {
+    let provision = profile
+        .filter(|profile| profile.sysroot())
+        .map(|profile| &profile.provision_manifest);
+    let lease = if provision.is_some() {
+        7200
+    } else if profile.is_some() {
         2700
     } else {
         LEASE_SECONDS
@@ -264,6 +380,7 @@ pub async fn claim(
              WHERE j.state = 'queued' AND j.due <= clock_timestamp() AND NOT a.revoked
                 AND a.policy #>> '{{input,kind}}' = $1
                 AND (a.policy #>> '{{input,profile_sha256}}') IS NOT DISTINCT FROM $4::text
+                AND (a.policy #>> '{{sysroot_review,provision_sha256}}') IS NOT DISTINCT FROM $5::text
                 AND ($3::text IS NULL OR NOT EXISTS (
                     SELECT FROM git_catalog.markdown_jobs active
                     WHERE active.runner_fingerprint IS NOT NULL AND active.state = 'running'
@@ -286,7 +403,7 @@ pub async fn claim(
          FROM claimed j JOIN git_catalog.markdown_approvals a USING (source_id, policy_version)
          LEFT JOIN tips tip USING (source_id)"
             ),
-            &[&kind, &lease, &fingerprint, &profile_sha256],
+            &[&kind, &lease, &fingerprint, &profile_sha256, &provision],
         )
         .await?;
     row.map(read_job).transpose()
@@ -345,10 +462,17 @@ fn read_job(row: Row) -> Result<Job> {
         .as_object_mut()
         .ok_or("invalid Markdown approval")?
         .remove("github_docs_review");
+    let sysroot_review = policy
+        .as_object_mut()
+        .ok_or("invalid Markdown approval")?
+        .remove("sysroot_review");
     let approval: Approval = serde_json::from_value(policy)?;
     approval.validate()?;
     if review.is_some() != approval.input.github_docs_profile().is_some() {
         return Err("missing or unexpected GitHub Docs review".into());
+    }
+    if sysroot_review.is_some() != approval.input.sysroot_profile().is_some() {
+        return Err("missing or unexpected sysroot review".into());
     }
     let git = if let Some(repo) = row.get::<_, Option<Uuid>>("repository_id") {
         let format: ObjectFormat = row.get::<_, &str>("object_format").parse()?;
@@ -371,6 +495,8 @@ fn read_job(row: Row) -> Result<Job> {
         build_identity: row.get("build_identity"),
         lease_seconds: row.get("lease_seconds"),
         github_docs_review: review.map(serde_json::from_value).transpose()?,
+        sysroot_review: sysroot_review.map(serde_json::from_value).transpose()?,
+        runner_fingerprint: row.get("runner_fingerprint"),
     })
 }
 
@@ -396,11 +522,19 @@ async fn recheck(tx: &Transaction<'_>, job: &Job) -> Result<bool> {
          LEFT JOIN tips tip USING (source_id)
          WHERE j.job_id = $1 AND j.attempts = $2 AND j.state = 'running'
            AND j.lease_until > clock_timestamp()
+           AND ($3::text IS NULL OR (j.build_key = $3 AND j.runner_fingerprint = $4))
            AND (j.generation_id, j.commit_oid, j.git_policy_version)
                IS NOT DISTINCT FROM (tip.generation_id, tip.peeled_commit, tip.policy_version)
          FOR UPDATE OF j"
             ),
-            &[&job.id, &job.attempt],
+            &[
+                &job.id,
+                &job.attempt,
+                &job.build_key
+                    .as_ref()
+                    .filter(|_| job.sysroot_review.is_some()),
+                &job.runner_fingerprint,
+            ],
         )
         .await?
         .is_some())
@@ -417,6 +551,7 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
         return Ok(false);
     }
     let source = job.approval.source_id.parse::<RepositoryId>()?.uuid();
+    let mut summary = None;
     let (state, reason, delay) = match status {
         Outcome::Publish {
             artifact,
@@ -454,6 +589,16 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
             ("succeeded", None, 0)
         }
         Outcome::Unchanged => ("succeeded", None, 0),
+        Outcome::VerifiedSysroot(verified) => {
+            if job.sysroot_review.is_none()
+                || job.build_key.is_none()
+                || job.runner_fingerprint.is_none()
+            {
+                return Err("sysroot verification requires an active bound build".into());
+            }
+            summary = Some(verified);
+            ("succeeded", Some("sysroot_artifacts_verified"), 0)
+        }
         Outcome::Failure { reason, retry } => match retry.filter(|_| job.attempt < RETRIES) {
             Some(delay) => (
                 "queued",
@@ -466,9 +611,11 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
     if tx
         .execute(
             "UPDATE git_catalog.markdown_jobs SET state = $2, reason = $3, lease_until = NULL,
-             due = clock_timestamp() + make_interval(secs => $4::integer)
+             due = clock_timestamp() + make_interval(secs => $4::integer),
+             build_identity = CASE WHEN $5::jsonb IS NULL THEN build_identity
+                   ELSE jsonb_build_object('identity',build_identity,'sysroot_validation',$5::jsonb) END
          WHERE job_id = $1 AND lease_until > clock_timestamp()",
-            &[&job.id, &state, &reason, &delay],
+            &[&job.id, &state, &reason, &delay, &summary],
         )
         .await?
         != 1
@@ -486,6 +633,7 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
 }
 
 pub enum Outcome<'a> {
+    VerifiedSysroot(&'a Value),
     Publish {
         artifact: &'a str,
         docs: &'a [Document],

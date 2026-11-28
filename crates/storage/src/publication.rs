@@ -191,7 +191,7 @@ pub async fn read_generation<T: Send + 'static>(
     requested: Option<i64>,
     operation: impl FnOnce(Generation, &Reader) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    read(client, repo, requested, false, operation).await
+    read(client, repo, requested, ReadScope::Generation, operation).await
 }
 
 pub async fn read_exploration<T: Send + 'static>(
@@ -200,14 +200,36 @@ pub async fn read_exploration<T: Send + 'static>(
     requested: Option<i64>,
     operation: impl FnOnce(Generation, &Reader) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    read(client, repo, requested, true, operation).await
+    read(client, repo, requested, ReadScope::Exploration, operation).await
+}
+
+pub async fn read_sysroot_export<T: Send + 'static>(
+    client: &mut Client,
+    repo: RepositoryId,
+    generation: i64,
+    operation: impl FnOnce(Generation, &Reader) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    read(
+        client,
+        repo,
+        Some(generation),
+        ReadScope::SysrootExport,
+        operation,
+    )
+    .await
+}
+
+enum ReadScope {
+    Generation,
+    Exploration,
+    SysrootExport,
 }
 
 async fn read<T: Send + 'static>(
     client: &mut Client,
     repo: RepositoryId,
     requested: Option<i64>,
-    require_exploration: bool,
+    scope: ReadScope,
     operation: impl FnOnce(Generation, &Reader) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let repository = filesystem_fence(repo, LockScope::Repository, LockMode::Shared).await?;
@@ -236,7 +258,7 @@ async fn read<T: Send + 'static>(
     }
     let format: ObjectFormat = row.get::<_, &str>(2).parse()?;
     let sequence = row.get(1);
-    let exploration = if require_exploration {
+    let exploration = if !matches!(scope, ReadScope::Generation) {
         Some(
             exploration::get(&tx, repo, Some(id))
                 .await?
@@ -273,6 +295,11 @@ async fn read<T: Send + 'static>(
     let signal = cancellation.0.clone();
     let mut work = tokio::task::spawn_blocking(move || {
         let reader = Reader::fenced(repo, format, repository, generation, signal);
+        let reader = if matches!(scope, ReadScope::SysrootExport) {
+            reader.with_sysroot_export_deadline()
+        } else {
+            reader
+        };
         operation(
             Generation {
                 id,

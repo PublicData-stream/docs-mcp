@@ -6,3 +6,4 @@ mod github_docs;
 pub mod hosted;
 pub mod jobs;
 mod registry;
+pub mod sysroot;

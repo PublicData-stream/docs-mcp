@@ -49,12 +49,13 @@ The GitHub Docs artifact is `documents.json` with rendered Markdown, origins,
 and partition coverage verified against the immutable reviewed manifest. Its
 profile allows 6 CPUs, 12 GiB memory, 24 GiB ext4 scratch, and 1,800 seconds of
 execution within a 2,700-second lease. It uses the shared 512 PID and
-131,072-inode limits and permits zero swap. The future sysroot artifacts are
-`alloc.json`, `core.json`, and `std.json` plus their protocol digests.
-The Phase 1 transport ceilings for those profiles are 40 MiB and
-128 MiB per file respectively. The sysroot adapter, trusted projection, and
-measured resource profile are future work. Fixture builds can exercise both
-kinds with a fixed synthetic projection.
+131,072-inode limits and permits zero swap. The sysroot profile validates
+Rust 1.100.1 on `x86_64-unknown-linux-gnu`. It returns a manifest and
+`alloc.json`, `core.json`, and `std.json` over the same protocol. It allows
+12 CPUs, 24 GiB memory, zero swap, 64 GiB ext4 scratch and 524,288 inodes.
+Execution is bounded to 90 minutes within a two-hour lease. See the
+[sysroot validation procedure](../markdown.md#validate-a-rust-sysroot-build)
+for input and artifact limits.
 
 ## Identity, grants, and recovery
 
@@ -81,8 +82,11 @@ use null. Required documents with unapproved origins fail the candidate.
 GitHub Docs registration requires a reviewed manifest and an exact profile
 fingerprint. The approval owns the bounded manifest, including canonical
 routes, expected body digests, and Git blob origins. A certificate authorized
-for a different profile cannot claim the job. Sysroot registration remains
-disabled.
+for a different profile cannot claim the job. A migrator queues each
+sysroot validation explicitly against a reviewed generation, tag and profile.
+Successful validation stores a bounded summary on the job and discards the
+raw artifacts. The Markdown publication transaction and its receipts are
+reserved for projected documents.
 
 Migration `0010` preserves existing rows and digests and fences protocol 1
 leases. The Compose cutover drains active attempts and takes a verified

@@ -69,6 +69,12 @@ pub enum Input {
         release: String,
         target: String,
         api_scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_generation: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_sha256: Option<String>,
     },
 }
 
@@ -93,6 +99,13 @@ impl Input {
     pub fn github_docs_profile(&self) -> Option<&str> {
         match self {
             Self::GithubDocs { profile_sha256, .. } => profile_sha256.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn sysroot_profile(&self) -> Option<&str> {
+        match self {
+            Self::RustSysrootRustdoc { profile_sha256, .. } => profile_sha256.as_deref(),
             _ => None,
         }
     }
@@ -235,12 +248,26 @@ impl Approval {
                 release,
                 target,
                 api_scope,
+                approved_generation,
+                profile_sha256,
+                review_sha256,
                 ..
             } if !exact_version(release)
                 || release.contains(['-', '+'])
                 || reference.strip_prefix("refs/tags/") != Some(release)
                 || !slug(target)
-                || !slug(api_scope) =>
+                || !slug(api_scope)
+                || !match (approved_generation, profile_sha256, review_sha256) {
+                    (None, None, None) => true,
+                    (Some(generation), Some(profile), Some(review)) => {
+                        *generation >= 0
+                            && valid_digest(profile)
+                            && valid_digest(review)
+                            && target == crate::builder::CARGO_TARGET
+                            && api_scope == "public_std"
+                    }
+                    _ => false,
+                } =>
             {
                 return Err("invalid Rust sysroot partition".into());
             }

@@ -11,13 +11,14 @@ use std::{
 
 use docs_mcp_core::{
     Result,
-    builder::{Artifact, BuildIdentity, Builder, PROTOCOL, Profile},
+    builder::{Artifact, BuildIdentity, Builder, PROTOCOL, Profile, SYSROOT_OUTPUT_BYTES},
     markdown::{digest, digest_hex, valid_digest},
 };
 use docs_mcp_storage::connect;
 use docs_mcp_sync::markdown::{
     git,
     jobs::{self, Outcome},
+    sysroot,
 };
 use rustls::{
     RootCertStore, ServerConfig,
@@ -115,6 +116,7 @@ fn authorization(fixtures: bool) -> Result<BTreeMap<String, Profile>> {
         if !valid_digest(&entry.certificate_sha256)
             || (entry.profile.builder != Builder::GitRustdoc
                 && !entry.profile.github_docs()
+                && !entry.profile.sysroot()
                 && (!fixtures || entry.profile.implementation != "synthetic-1"))
             || profiles
                 .insert(entry.certificate_sha256, entry.profile)
@@ -244,11 +246,20 @@ async fn respond(
     header: Value,
     body: Option<(std::fs::File, usize)>,
 ) -> Result<()> {
+    respond_with_deadline(stream, header, body, Duration::from_secs(90)).await
+}
+
+async fn respond_with_deadline(
+    stream: &mut TlsStream<TcpStream>,
+    header: Value,
+    body: Option<(std::fs::File, usize)>,
+    deadline: Duration,
+) -> Result<()> {
     let header = serde_json::to_vec(&header)?;
     if header.len() > HEADER_BYTES {
         return Err("builder response header too large".into());
     }
-    tokio::time::timeout(Duration::from_secs(90), async {
+    tokio::time::timeout(deadline, async {
         stream.write_u32(header.len() as u32).await?;
         stream.write_all(&header).await?;
         if let Some((file, bytes)) = body {
@@ -287,7 +298,7 @@ async fn lease(
                 &job,
                 Outcome::Failure {
                     reason: "git_input_unavailable",
-                    retry: Some(Duration::from_secs(60)),
+                    retry: (!profile.sysroot()).then_some(Duration::from_secs(60)),
                 },
             )
             .await?;
@@ -318,7 +329,7 @@ async fn lease(
     } else {
         0
     };
-    respond(
+    respond_with_deadline(
         stream,
         json!({
             "status":"job", "version": PROTOCOL, "job_id":job.id, "attempt":job.attempt,
@@ -327,6 +338,7 @@ async fn lease(
             "expected_artifacts":profile.artifacts(),
         }),
         Some((bundle.archive, bundle.bytes)),
+        Duration::from_secs(profile.transfer_seconds()),
     )
     .await
 }
@@ -384,8 +396,27 @@ async fn handle_request(
                         || !(1..=*max).contains(&entry.bytes)
                         || !valid_digest(&entry.sha256)
                 })
+                || (profile.sysroot()
+                    && artifacts
+                        .iter()
+                        .try_fold(0usize, |sum, part| sum.checked_add(part.bytes))
+                        .is_none_or(|total| total > SYSROOT_OUTPUT_BYTES))
             {
+                if profile.sysroot() {
+                    jobs::finish(
+                        client,
+                        &job,
+                        Outcome::Failure {
+                            reason: "builder_invalid_artifact",
+                            retry: None,
+                        },
+                    )
+                    .await?;
+                }
                 return respond(stream, json!({"status":"rejected"}), None).await;
+            }
+            if profile.sysroot() {
+                return complete_sysroot(client, stream, profile, job, artifacts).await;
             }
             let mut staged = tokio::time::timeout(Duration::from_secs(90), async {
                 let mut files = Vec::with_capacity(artifacts.len());
@@ -428,6 +459,58 @@ async fn handle_request(
             false
         }
     };
+    respond(
+        stream,
+        json!({"status":if accepted { "accepted" } else { "rejected" }}),
+        None,
+    )
+    .await
+}
+
+async fn complete_sysroot(
+    client: &mut tokio_postgres::Client,
+    stream: &mut TlsStream<TcpStream>,
+    profile: &Profile,
+    job: jobs::Job,
+    artifacts: Vec<Artifact>,
+) -> Result<()> {
+    let staged = tokio::time::timeout(Duration::from_secs(profile.transfer_seconds()), async {
+        let mut files = Vec::with_capacity(artifacts.len());
+        for descriptor in &artifacts {
+            files.push(
+                stage_artifact(stream, descriptor)
+                    .await?
+                    .ok_or("wrong sysroot artifact digest")?
+                    .into_std()
+                    .await,
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(files)
+    })
+    .await;
+    let (job, verified) = match staged {
+        Ok(Ok(files)) => {
+            tokio::task::spawn_blocking(move || {
+                let verified = sysroot::verify(&job, &artifacts, files);
+                (job, verified)
+            })
+            .await?
+        }
+        Ok(Err(error)) => (job, Err(error)),
+        Err(error) => (job, Err(error.into())),
+    };
+    let outcome = match &verified {
+        Ok(summary) => Outcome::VerifiedSysroot(summary),
+        Err(_error) => {
+            #[cfg(feature = "phase6-fixtures")]
+            eprintln!("sysroot result rejected: {_error}");
+            Outcome::Failure {
+                reason: "builder_invalid_artifact",
+                retry: None,
+            }
+        }
+    };
+    let accepted = jobs::finish(client, &job, outcome).await? && verified.is_ok();
     respond(
         stream,
         json!({"status":if accepted { "accepted" } else { "rejected" }}),

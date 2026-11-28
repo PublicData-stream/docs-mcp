@@ -25,7 +25,7 @@ use super::{
     convert,
     github_docs::REVIEW_NAME,
     jobs::{self, Job, Outcome},
-    registry,
+    registry, sysroot,
 };
 
 const EXPORT_BYTES: usize = 96 * 1024 * 1024;
@@ -50,6 +50,15 @@ pub async fn bundle(
     job: &Job,
     fixture: Option<&crate::upstream::Fixture>,
 ) -> Result<Bundle> {
+    if job.sysroot_review.is_some() {
+        let archive = sysroot::archive(client, job, fixture.is_some()).await?;
+        return seal(
+            archive,
+            String::new(),
+            docs_mcp_core::builder::SYSROOT_BUNDLE_BYTES,
+        )
+        .await;
+    }
     let mut archive = if job.github_docs_review.is_some() {
         github_docs_archive(client, job, fixture.is_some()).await?
     } else {
@@ -62,16 +71,16 @@ pub async fn bundle(
             )
             .await??;
         }
-        return seal(archive, workspace.package_path).await;
+        return seal(archive, workspace.package_path, BUNDLE_BYTES).await;
     };
     archive.finish()?;
-    seal(archive, String::new()).await
+    seal(archive, String::new(), BUNDLE_BYTES).await
 }
 
-async fn seal(archive: tar::Builder<File>, package_path: String) -> Result<Bundle> {
+async fn seal(archive: tar::Builder<File>, package_path: String, maximum: usize) -> Result<Bundle> {
     let mut archive = archive.into_inner()?;
     let bytes = usize::try_from(archive.metadata()?.len())?;
-    if !(1..=BUNDLE_BYTES).contains(&bytes) {
+    if !(1..=maximum).contains(&bytes) {
         return Err("build input exceeds byte budget".into());
     }
     archive.rewind()?;

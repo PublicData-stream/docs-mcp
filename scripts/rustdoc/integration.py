@@ -1,4 +1,4 @@
-"""Qualify Markdown builders against synthetic inputs through the normal MCP endpoint."""
+"""Qualify Markdown builders through the normal Sync and MCP endpoints."""
 
 import argparse
 from contextlib import contextmanager
@@ -6,9 +6,11 @@ from gzip import GzipFile, compress
 from hashlib import sha256
 import importlib.util
 import io
+from ipaddress import IPv4Network
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 import sys
@@ -18,8 +20,10 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from runner import LABEL, rpc
-from wire import DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_REVIEW, GITHUB_DOCS_TOOLCHAIN
+from runner import LABEL, PROTOCOL, rpc
+from wire import (DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_REVIEW,
+                  GITHUB_DOCS_TOOLCHAIN, SYSROOT_ARTIFACTS, SYSROOT_IMPLEMENTATION,
+                  SYSROOT_REVIEW, SYSROOT_RUNTIME, SYSROOT_TOOLCHAIN, read_header, write_header)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/phase5"))
@@ -57,6 +61,14 @@ GITHUB_REUSABLE = "data/reusables/fixture/intro.md"
 GITHUB_ROUTE = "/en/get-started/article"
 GITHUB_TEXT = "자료 from a reusable"
 SYSROOT_SOURCE = "1c131a34-f352-44fd-923f-44c0f8a063fd"
+SYSROOT_VALIDATION_SOURCE = "e66fcaab-1565-4af6-bc3d-7d370bb75308"
+SYSROOT_REAL_SOURCE = "2ddd353e-d4a2-49b8-adfa-c4757f94832e"
+SYSROOT_RELEASE = "1.100.1"
+SYSROOT_REF = f"refs/tags/{SYSROOT_RELEASE}"
+SYSROOT_CRATES = ("alloc", "core", "std")
+RUST_SOURCE_URL = "https://github.com/rust-lang/rust"
+RUST_COMMIT = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+RUST_TAG = "cb66036c61403d002f3e093b9952d660eab7892c"
 DENIED_SOURCE = "c8321042-1435-49fc-96ed-13e3faf67505"
 LEGACY_SOURCE = "df22dd39-7f9c-4139-8f13-9c069f1669d1"
 LEGACY_DIGEST = "a" * 64
@@ -167,6 +179,27 @@ fn main() {
     (root / "rustdoc-tip").write_text(tip)
     if real_github:
         github_fixture(root, repo)
+    sysroot_fixture(repo_path(root, "sha1"))
+
+
+def sysroot_fixture(repo):
+    def library_file(name):
+        return dir_entry(repo, name, [dir_entry(repo, b"src", [
+            file_entry(repo, b"lib.rs", b"//! Reviewed synthetic crate.\n")
+        ])])
+    backtrace = git(repo, "commit-tree", tree(repo, [dir_entry(repo, b"src", [
+        file_entry(repo, b"lib.rs", b"//! Reviewed synthetic backtrace.\n")
+    ])]), "-m", "Synthetic backtrace Gitlink").strip()
+    release_tree = tree(repo, [
+        file_entry(repo, b"x.py", b"# Synthetic bootstrap input.\n", b"100755"),
+        file_entry(repo, b"bootstrap-link", b"x.py", b"120000"),
+        file_entry(repo, b"unapproved.txt", b"Stay outside the bundle.\n"),
+        dir_entry(repo, b"library", [*(library_file(name.encode()) for name in SYSROOT_CRATES),
+                                     (b"160000", b"commit", backtrace, b"backtrace")]),
+    ])
+    commit = git(repo, "commit-tree", release_tree, "-m", "Synthetic sysroot release").strip()
+    git(repo, "tag", "-a", SYSROOT_RELEASE, commit.decode(), "-m", "Synthetic annotated sysroot tag")
+    git(repo, "update-ref", "refs/heads/approved/sysroot-backtrace", backtrace.decode())
 
 
 def github_fixture(root, repo):
@@ -209,20 +242,20 @@ def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def github_profile(image):
+def builder_profile(image, builder, implementation, toolchain):
     label = "org.docs-mcp.provision-manifest"
     provision = subprocess.check_output([
         "/usr/bin/docker", "--host", "unix:///run/docker.sock", "image", "inspect", "--format",
         '{{index .Config.Labels "' + label + '"}}', image,
     ], text=True, timeout=15).strip()
     if len(provision) != 64 or any(char not in "0123456789abcdef" for char in provision):
-        raise ValueError(f"GitHub Docs fixture image has no valid {label} label")
-    return {"builder": "github_docs", "contract": 1, "image_digest": image.rsplit("sha256:", 1)[1],
-            "implementation": GITHUB_DOCS_IMPLEMENTATION, "toolchain": GITHUB_DOCS_TOOLCHAIN,
+        raise ValueError(f"Builder image has no valid {label} label")
+    return {"builder": builder, "contract": 1, "image_digest": image.rsplit("sha256:", 1)[1],
+            "implementation": implementation, "toolchain": toolchain,
             "provision_manifest": provision}
 
 
-def certificates(stack, image, real_github_profile):
+def certificates(stack, image, extra_profiles, *, fixture_profiles=True):
     credentials = stack.root / "runner"
     credentials.mkdir(mode=0o700)
     ca = credentials / "ca.crt"
@@ -233,9 +266,10 @@ def certificates(stack, image, real_github_profile):
         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         "-addext", "subjectKeyIdentifier=hash", "-keyout", ca_key, "-out", ca)
     profiles = []
-    names = {"client": "git_rustdoc", "github": "github_docs", "sysroot": "rust_sysroot_rustdoc"}
-    if real_github_profile:
-        names["github-real"] = "github_docs"
+    names = {"client": "git_rustdoc"}
+    if fixture_profiles:
+        names.update(github="github_docs", sysroot="rust_sysroot_rustdoc")
+    names.update({name: profile["builder"] for name, profile in extra_profiles.items()})
     for endpoint, usage in [("server", "serverAuth"), ("unlisted", "clientAuth"),
                             *((name, "clientAuth") for name in names)]:
         key, csr, cert, ext = [credentials / f"{endpoint}.{suffix}" for suffix in ("key", "csr", "crt", "ext")]
@@ -249,7 +283,7 @@ def certificates(stack, image, real_github_profile):
         run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
             "-out", cert, "-days", "1", "-extfile", ext)
         if endpoint in names:
-            profile = real_github_profile if endpoint == "github-real" else {
+            profile = extra_profiles.get(endpoint) or {
                 "builder": names[endpoint], "contract": 1,
                 "image_digest": image.rsplit("sha256:", 1)[1],
                 "implementation": ("f2201305fdb6da6a980bbe4ff5176d14e5030bc4"
@@ -283,7 +317,7 @@ def supervisor(stack, image, *, preflight="client", runtime_profile="standard"):
     creds = stack.root / "runner"
     os.chown(creds, uid, gid)
     for path in creds.iterdir():
-        if path.name == "ca.crt" or (path.stem in {"client", "github", "sysroot", "github-real"}
+        if path.name == "ca.crt" or (path.stem in {"client", "github", "sysroot", "github-real", "sysroot-real"}
                                     and path.suffix in {".crt", ".key", ".json"}):
             os.chown(path, uid, gid)
             path.chmod(0o400)
@@ -310,7 +344,7 @@ def supervisor(stack, image, *, preflight="client", runtime_profile="standard"):
                     "--profile", str(creds / f"{name}.json"), "--slot-socket", str(socket), "--state", str(state),
                     "--docker-socket", endpoint, "--daemon-id", daemon, "--engine-version", version,
                     "--image", image, "--fixture", "--fixture-diagnostics", *options,
-                ], check=True, timeout=160)
+                ], check=True, timeout=6_300 if runtime_profile == SYSROOT_RUNTIME else 160)
 
             call(preflight, "--check")
             call(preflight, "--check-lifecycle")
@@ -448,6 +482,351 @@ def artifact_sha256(stack, source_id):
     """)
 
 
+def inventory(repo, commit, paths, *, prefix=""):
+    entries = []
+    for entry in git(repo, "ls-tree", "-rzl", commit, "--", *paths).rstrip(b"\0").split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        mode, kind, oid, size = metadata.split()
+        if kind == b"blob":
+            entries.append({"path": prefix + path.decode(), "oid": oid.decode(),
+                            "mode": int(mode, 8), "bytes": int(size)})
+    return sorted(entries, key=lambda entry: entry["path"])
+
+
+def sysroot_review(repo, profile):
+    tag = git(repo, "rev-parse", SYSROOT_REF).strip().decode()
+    commit = git(repo, "rev-parse", f"{SYSROOT_REF}^{{commit}}").strip().decode()
+    backtrace = git(repo, "ls-tree", commit, "library/backtrace").split()[2].decode()
+    [link] = inventory(repo, commit, ["bootstrap-link"])
+    review = {
+        "version": 1, "tag_oid": tag, "profile_sha256": sha256(canonical_json(profile)).hexdigest(),
+        "provision_sha256": profile["provision_manifest"], "backtrace_commit": backtrace,
+        "source_files": inventory(repo, commit, ["x.py", "library"]),
+        "backtrace_files": inventory(repo, backtrace, ["src"], prefix="library/backtrace/"),
+        "links": [{"path": link["path"], "oid": link["oid"], "target": "x.py"}],
+    }
+    return commit, review
+
+
+def request_sysroot(stack, approval_path, source_id, repository, generation, commit, review,
+                    request_id=None, *, expected=0):
+    request_id = request_id or str(uuid.uuid4())
+    review_body = canonical_json(review)
+    (stack.root / SYSROOT_REVIEW).write_bytes(review_body)
+    approval = {
+        "source_id": source_id, "policy_version": 1,
+        "reviewer": "Disposable qualification operator",
+        "license_evidence": "Reviewed qualification inputs",
+        "notice": "Disposable Rust sysroot validation",
+        "input": {
+            "kind": "rust_sysroot_rustdoc", "repository_id": repository, "reference": SYSROOT_REF,
+            "commit_oid": commit, "release": SYSROOT_RELEASE, "target": TARGET, "api_scope": "public_std",
+            "approved_generation": generation, "profile_sha256": review["profile_sha256"],
+            "review_sha256": sha256(review_body).hexdigest(),
+        },
+        "grants": [{"source_path_glob": "library/**/*.rs", "path_glob": "rust-sysroot/**/*.md"}],
+    }
+    approval_path.write_bytes(canonical_json(approval))
+    result = stack.compose(
+        "run", "--rm", "--no-deps", "migrate", "--validate-rust-sysroot", "--approval-file", phase2.APPROVAL,
+        "--manifest-file", f"/{SYSROOT_REVIEW}", "--request-id", request_id, expected=expected,
+    )
+    if expected == 0:
+        replies = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        assert replies == [{"job_id": request_id}], result.stdout
+    return request_id, result
+
+
+def check_sysroot_invisible(stack, wire, source_id):
+    assert source(wire, source_id) is None
+    assert phase2.sql(stack, f"""SELECT (SELECT count(*) FROM git_catalog.markdown_snapshots
+                  WHERE source_id = '{source_id}'), (SELECT count(*) FROM git_catalog.markdown_documents
+                  WHERE source_id = '{source_id}'), (SELECT count(*) FROM git_catalog.markdown_build_receipts
+                  WHERE source_id = '{source_id}')""") == "0|0|0"
+
+
+def synthetic_artifacts(job, root, *, change=None):
+    body = []
+    descriptors = []
+    for crate in SYSROOT_CRATES:
+        payload = {
+            "root": 0, "crate_version": SYSROOT_RELEASE, "includes_private": False,
+            "index": {"0": {"id": 0, "crate_id": 0, "name": crate, "visibility": "public",
+                            "span": {"filename": f"library/{crate}/src/lib.rs", "begin": [1, 1], "end": [1, 2]},
+                            "docs": "Reviewed synthetic crate.", "links": {}, "attrs": [],
+                            "deprecation": None, "stability": None, "const_stability": None,
+                            "inner": {"module": {"is_crate": True, "items": [], "is_stripped": False}}}},
+            "paths": {"0": {"crate_id": 0, "path": [crate], "kind": "module"}},
+            "external_crates": {}, "target": {"triple": TARGET, "target_features": []},
+            "format_version": 61,
+        }
+        if crate == "std" and change:
+            if change == "target":
+                payload["target"]["triple"] = "aarch64-unknown-linux-gnu"
+            elif change == "format":
+                payload["format_version"] = 62
+            elif change == "private":
+                payload["includes_private"] = True
+            elif change == "wrong_root":
+                payload["index"]["0"]["name"] = "another_crate"
+        path = root / f"{crate}.json"
+        path.write_bytes(canonical_json(payload))
+        body.append(path)
+        descriptors.extend(completion(job, path, path.name)["artifacts"])
+    manifest = root / "sysroot-manifest.json"
+    identity = job["identity"]
+    manifest.write_bytes(canonical_json({
+        "version": 1, "build_key": job["build_key"], "bundle_sha256": identity["bundle_sha256"],
+        "release": SYSROOT_RELEASE, "commit_oid": identity["commit_oid"], "target": TARGET, "format": 61,
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "rustdoc": "rustdoc 1.100.1 (20ddd0171 2026-11-25)",
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)", "artifacts": descriptors,
+    }))
+    command = completion(job, manifest, manifest.name)
+    command["artifacts"].extend(descriptors)
+    return command, (manifest, *body)
+
+
+def qualify_sysroot_wire(stack, upstream, approval_path, wire, config, unrelated_tls, repo, generation, profile):
+    credentials = stack.root / "runner"
+    tls = ssl.create_default_context(cafile=credentials / "ca.crt")
+    tls.load_cert_chain(credentials / "sysroot-wire.crt", credentials / "sysroot-wire.key")
+    commit, review = sysroot_review(repo_path(upstream, "sha1"), profile)
+    source_id = SYSROOT_VALIDATION_SOURCE
+
+    def queue(request_id=None):
+        return request_sysroot(stack, approval_path, source_id, repo, generation, commit, review, request_id)[0]
+
+    def status(job_id):
+        return phase2.sql(stack, f"SELECT state || '|' || coalesce(reason, '') FROM git_catalog.markdown_jobs "
+                                 f"WHERE job_id = '{job_id}'")
+
+    def lease(directory, job_id):
+        bundle = directory / "job.tar"
+        bundle.unlink(missing_ok=True)
+        result = rpc(config, tls, {"operation": "lease"}, incoming=bundle, sysroot=True)
+        assert result["status"] == "job" and result["job_id"] == job_id, result
+        assert result["expected_artifacts"] == [list(item) for item in SYSROOT_ARTIFACTS]
+        return result, bundle
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="docs-mcp-sysroot-wire-") as directory:
+        root = Path(directory)
+        for invalid_review in ({**review, "tag_oid": "f" * 40},
+                               {**review, "links": [{**review["links"][0], "target": "../outside"}]}):
+            rejected_id = str(uuid.uuid4())
+            _, rejected = request_sysroot(stack, approval_path, rejected_id, repo, generation, commit, invalid_review,
+                                          expected=None)
+            assert rejected.returncode, rejected.stdout
+            assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_approvals "
+                                     f"WHERE source_id = '{rejected_id}'") == "0"
+        job_id = queue()
+        assert queue(job_id) == job_id and status(job_id) == "queued|"
+        _, duplicate = request_sysroot(stack, approval_path, source_id, repo, generation, commit, review, expected=None)
+        assert duplicate.returncode, duplicate.stdout
+        assert rpc(config, unrelated_tls, {"operation": "lease"})["status"] == "idle"
+        job, bundle = lease(root, job_id)
+        with tarfile.open(bundle) as packaged:
+            assert json.load(packaged.extractfile(SYSROOT_REVIEW)) == review
+            assert packaged.getmember("workspace/x.py").mode & 0o111
+            assert packaged.getmember("workspace/bootstrap-link").isreg()
+            assert packaged.extractfile("workspace/bootstrap-link").read() == packaged.extractfile("workspace/x.py").read()
+            assert "workspace/unapproved.txt" not in packaged.getnames()
+        command, body = synthetic_artifacts(job, root)
+        assert rpc(config, tls, command, outgoing=body, sysroot=True)["status"] == "accepted"
+        assert status(job_id) == "succeeded|sysroot_artifacts_verified"
+        summary = sysroot_status(stack, source_id, job_id)["sysroot_validation"]
+        assert summary["format"] == 61 and summary["target"] == TARGET
+        assert [crate["sha256"] for crate in summary["crates"]] == [entry["sha256"] for entry in command["artifacts"][1:]]
+        assert rpc(config, tls, {"operation": "active", **attempt(job)})["status"] == "rejected"
+        assert rpc(config, tls, command)["status"] == "rejected"
+
+        for failure in ("target", "format", "private", "wrong_root", "digest", "missing", "aggregate"):
+            job_id = queue()
+            job, _ = lease(root, job_id)
+            command, body = synthetic_artifacts(job, root, change=failure)
+            if failure == "digest":
+                body[-1].write_bytes(b"{}".ljust(body[-1].stat().st_size, b" "))
+            if failure == "missing":
+                command["artifacts"].pop()
+                body = ()
+            if failure == "aggregate":
+                for artifact, (_, limit) in zip(command["artifacts"][1:], SYSROOT_ARTIFACTS[1:], strict=True):
+                    artifact["bytes"] = limit
+                body = ()
+            assert rpc(config, tls, command, outgoing=body, sysroot=True)["status"] == "rejected", failure
+            assert status(job_id) == "failed|builder_invalid_artifact", failure
+
+        job_id = queue()
+        timed_out, _ = lease(root, job_id)
+        assert rpc(config, tls, {"operation": "fail", **attempt(timed_out),
+                                 "reason": "timeout"})["status"] == "accepted"
+        assert status(job_id) == "queued|builder_timeout"
+        phase2.sql(stack, f"UPDATE git_catalog.markdown_jobs SET due = clock_timestamp() WHERE job_id = '{job_id}'")
+        retry, _ = lease(root, job_id)
+        assert retry["attempt"] == timed_out["attempt"] + 1
+        assert rpc(config, tls, {"operation": "active", **attempt(timed_out)})["status"] == "rejected"
+        command, body = synthetic_artifacts(retry, root)
+        with socket.create_connection((config.host, config.port), timeout=10) as tcp, \
+                tls.wrap_socket(tcp, server_hostname=config.server_name) as peer, peer.makefile("rwb") as pipe:
+            write_header(pipe, {"version": PROTOCOL, "request": command})
+            pipe.write(body[0].read_bytes())
+            pipe.flush()
+        eventually(lambda: status(job_id) == "failed|builder_invalid_artifact")
+
+        job_id = queue()
+        job, _ = lease(root, job_id)
+        command, body = synthetic_artifacts(job, root)
+        with socket.create_connection((config.host, config.port), timeout=10) as tcp, \
+                tls.wrap_socket(tcp, server_hostname=config.server_name) as peer, peer.makefile("rwb") as pipe:
+            write_header(pipe, {"version": PROTOCOL, "request": command})
+            pipe.write(body[0].read_bytes())
+            pipe.flush()
+            stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", source_id)
+            for artifact in body[1:]:
+                pipe.write(artifact.read_bytes())
+            pipe.flush()
+            assert read_header(pipe)["status"] == "rejected"
+        eventually(lambda: status(job_id).startswith("cancelled|"))
+        check_sysroot_invisible(stack, wire, source_id)
+    print("Verified validation-only sysroot multi-file completion, rejection, and revocation", flush=True)
+
+
+def sysroot_status(stack, source_id, job_id):
+    status = stack.exec("sync", "docs-mcp-sync", "--markdown-status", "--source", source_id)
+    return next(job for job in json.loads(status.stdout)["jobs"] if job["job_id"] == job_id)
+
+
+def seed_release_revision(stack, repository, generation, upstream):
+    """Seed the exact signed release into a disposable slot without its upstream history."""
+    assert git(upstream, "rev-parse", SYSROOT_REF).strip().decode() == RUST_TAG
+    assert git(upstream, "rev-parse", f"{SYSROOT_REF}^{{commit}}").strip().decode() == RUST_COMMIT
+    root = git(upstream, "rev-parse", f"{RUST_COMMIT}^{{tree}}").strip()
+    objects = {RUST_COMMIT.encode(), RUST_TAG.encode(), root}
+    for entry in git(upstream, "ls-tree", "-rtz", root).rstrip(b"\0").split(b"\0"):
+        mode, kind, oid = entry.split(b"\t", 1)[0].split()
+        if kind in {b"tree", b"blob"}:
+            objects.add(oid)
+        else:
+            assert kind == b"commit" and mode == b"160000"
+    assert 1 < len(objects) <= 100_000 and all(len(oid) == 40 for oid in objects)
+    pack_prefix = stack.root / "pack"
+    packed = git(upstream, "pack-objects", "--threads=2", pack_prefix,
+                 data=b"\n".join(sorted(objects)) + b"\n").strip().decode()
+    assert len(packed) == 40 and all(c in "0123456789abcdef" for c in packed)
+    pack_directory = stack.root / "store/repositories" / repository / "objects/pack"
+    for suffix in ("pack", "idx"):
+        pack = stack.root / f"pack-{packed}.{suffix}"
+        assert 0 < pack.stat().st_size <= 256 * 1024**2
+        os.chown(pack, 10002, 10002)
+        pack.chmod(0o444)
+        os.rename(pack, pack_directory / pack.name)
+    phase2.sql(stack, f"""BEGIN;
+        UPDATE git_catalog.repository_sources SET canonical_identity = '{RUST_SOURCE_URL}',
+            approved_refs = ARRAY[convert_to('{SYSROOT_REF}', 'UTF8')] WHERE repository_id = '{repository}';
+        DELETE FROM git_catalog.generation_refs WHERE repository_id = '{repository}' AND generation_id = {generation};
+        INSERT INTO git_catalog.generation_refs(repository_id,generation_id,object_format,ref_name,target_oid,target_type,peeled_commit)
+        VALUES ('{repository}',{generation},'sha1',convert_to('{SYSROOT_REF}','UTF8'),decode('{RUST_TAG}','hex'),
+                'tag',decode('{RUST_COMMIT}','hex'));
+        UPDATE git_catalog.repository_generations SET default_ref = convert_to('{SYSROOT_REF}', 'UTF8')
+           WHERE repository_id = '{repository}' AND generation_id = {generation}; COMMIT;""")
+    print(f"Seeded the exact Rust release's {len(objects):,} tag, commit, tree, and blob objects in the disposable catalog",
+          flush=True)
+
+
+def qualify_real_sysroot(tag, builder_image, image, rust, backtrace, *, rollback_tag=None):
+    profile = builder_profile(image, "rust_sysroot_rustdoc", SYSROOT_IMPLEMENTATION, SYSROOT_TOOLCHAIN)
+
+    def configure(stack, override):
+        fixture_control = IPv4Network(stack.env["CONTROL_CIDR"])
+        third, fourth = fixture_control.network_address.packed[2:]
+        private_control = IPv4Network(f"10.213.{third}.{fourth}/{fixture_control.prefixlen}")
+        network = {"CONTROL_CIDR": str(private_control), "SYNC_CONTROL_IP": str(private_control[2]),
+                   "FEED_CONTROL_IP": str(private_control[3])}
+        stack.env.update(network)
+        stack.context.update(network)
+        configure_builders(stack, override, tag, builder_image, {"sysroot-real": profile}, [SYSROOT_REVIEW],
+                           fixture_profiles=False)
+        fixture_profile = stack.root / "runner/sysroot-real.json"
+        review = subprocess.check_output([
+            sys.executable, "-B", str(ROOT / "scripts/rustdoc/sysroot_review.py"),
+            "--rust", str(rust), "--backtrace", str(backtrace), "--profile", str(fixture_profile),
+        ], timeout=90)
+        (stack.root / SYSROOT_REVIEW).write_bytes(review)
+
+    with phase2.stack(tag, control=True, rustdoc_runner=True, configure_stack=configure) as (
+        stack, _, approval_path, endpoint,
+    ):
+        policy = phase5.policy("sha1")
+        policy.update(optional_refs=[], prefixes=[])
+        phase2.register(stack, approval_path, policy)
+        generation = phase5.publish_registered(stack, endpoint, "sha1", 0)
+        repo = policy["repository"]
+        stack.compose("stop", "sync", "serve")
+        seed_release_revision(stack, repo, generation, rust)
+        override = stack.root / "phase2.json"
+        settings = json.loads(override.read_text())
+        for role in ("sync", "migrate"):
+            service = settings["services"][role]
+            service["image"] = f"docs-mcp-sync:{tag}"
+            service["environment"] = {key: value for key, value in service["environment"].items()
+                                      if not key.startswith("DOCS_MCP_PHASE6_")}
+        override.write_text(json.dumps(settings))
+        stack.compose("up", "--detach", "--no-deps", "--no-build", "--pull", "never", "sync", timeout=90)
+        stack.compose("start", "serve")
+        eventually(lambda: stack.exec("sync", "wget", "-T", "2", "-qO", "/dev/null",
+                                      "http://127.0.0.1:8081/healthz", expected=None).returncode == 0)
+        wire = phase5.Wire(stack)
+        wire.validate_registry()
+        review = json.loads((stack.root / SYSROOT_REVIEW).read_bytes())
+        summaries = []
+        with supervisor(stack, image, preflight="sysroot-real", runtime_profile=SYSROOT_RUNTIME) as build:
+            for _ in range(2):
+                job_id, _ = request_sysroot(stack, approval_path, SYSROOT_REAL_SOURCE, repo, generation,
+                                            RUST_COMMIT, review)
+                build("sysroot-real", "--once")
+                job = sysroot_status(stack, SYSROOT_REAL_SOURCE, job_id)
+                assert (job["state"], job["reason"]) == ("succeeded", "sysroot_artifacts_verified"), job
+                summary = job["sysroot_validation"]
+                assert [item["crate"] for item in summary["crates"]] == list(SYSROOT_CRATES)
+                assert summary["format"] == 61 and summary["target"] == TARGET
+                print(json.dumps({"release": RUST_COMMIT, "profile": profile, "verification": summary}), flush=True)
+                summaries.append(summary)
+                check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
+        stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", SYSROOT_REAL_SOURCE)
+        check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
+        if summaries[0]["crates"] == summaries[1]["crates"]:
+            print("Two fresh builds produced identical verified raw sysroot crate JSON", flush=True)
+        else:
+            print("Raw sysroot artifact digests differed across fresh builds", flush=True)
+        if rollback_tag:
+            check_sysroot_rollback(stack, override, rollback_tag)
+
+
+def check_sysroot_rollback(stack, override, tag):
+    assert phase2.sql(stack, "SELECT count(*) FROM git_catalog.markdown_jobs WHERE state IN ('queued', 'running')") == "0"
+    settings = json.loads(override.read_text())
+    for role in ("sync", "serve"):
+        settings["services"][role]["image"] = f"docs-mcp-{role}:{tag}"
+    settings["services"]["sync"]["environment"].update({
+        "DOCS_MCP_RUSTDOC_ENABLED": "0", "DOCS_MCP_RUSTDOC_RUNNER_BIND": "",
+    })
+    stack.compose("stop", "serve", "sync")
+    override.write_text(json.dumps(settings))
+    stack.compose("up", "--detach", "--no-deps", "--no-build", "--pull", "never", "sync", "serve", timeout=90)
+    for role in ("sync", "serve"):
+        eventually(lambda: stack.exec(role, "wget", "-T", "2", "-qO", "/dev/null",
+                                      "http://127.0.0.1:8081/healthz", expected=None).returncode == 0)
+    wire = phase5.Wire(stack)
+    wire.validate_registry()
+    check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
+    assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "10"
+    assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_jobs WHERE source_id = '{SYSROOT_REAL_SOURCE}' "
+                             "AND state = 'succeeded' AND reason = 'sysroot_artifacts_verified'") == "2"
+    print("Schema 10 rollback preserved drained validation status and MCP invisibility", flush=True)
+
+
 def qualify_github(stack, upstream, approval_path, wire, config, build, repo, generation, profile):
     commit = (upstream / "github-docs-tip").read_text()
     notice = ("GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 "
@@ -537,30 +916,40 @@ def qualify_github(stack, upstream, approval_path, wire, config, build, repo, ge
     return request, result, first
 
 
+def configure_builders(stack, override, tag, builder_image, profiles, review_files, *, fixture_profiles=True):
+    settings = json.loads(override.read_text())
+    settings["services"]["serve"]["image"] = f"docs-mcp-serve:{tag}"
+    settings["services"]["sync"]["environment"].update({
+        "DOCS_MCP_RUSTDOC_ENABLED": "1",
+        "DOCS_MCP_RUSTDOC_RUNNER_BIND": f"{stack.env['SYNC_CONTROL_IP']}:8785",
+    })
+    migrator = settings["services"]["migrate"]
+    migrator["image"] = f"docs-mcp-phase6-sync:{tag}"
+    migrator["environment"] = {
+        key: settings["services"]["sync"]["environment"][key]
+        for key in ("DOCS_MCP_PHASE6_UPSTREAM", "DOCS_MCP_PHASE6_UPSTREAM_CA")
+    }
+    for name in review_files:
+        review = stack.root / name
+        review.touch()
+        migrator["volumes"].append({
+            "type": "bind", "source": str(review), "target": f"/{name}", "read_only": True,
+        })
+    override.write_text(json.dumps(settings))
+    certificates(stack, builder_image, profiles, fixture_profiles=fixture_profiles)
+
+
 def transcript(tag, builder_image, github_image, backup_path, rollback_path):
-    real_github_profile = github_profile(github_image) if github_image else None
+    real_github_profile = (builder_profile(github_image, "github_docs", GITHUB_DOCS_IMPLEMENTATION,
+                                          GITHUB_DOCS_TOOLCHAIN) if github_image else None)
+    sysroot_profile = builder_profile(builder_image, "rust_sysroot_rustdoc", SYSROOT_IMPLEMENTATION, SYSROOT_TOOLCHAIN)
 
     def configure(stack, override):
-        settings = json.loads(override.read_text())
-        settings["services"]["serve"]["image"] = f"docs-mcp-serve:{tag}"
-        settings["services"]["sync"]["environment"].update({
-            "DOCS_MCP_RUSTDOC_ENABLED": "1",
-            "DOCS_MCP_RUSTDOC_RUNNER_BIND": f"{stack.env['SYNC_CONTROL_IP']}:8785",
-        })
+        review_files = [SYSROOT_REVIEW, GITHUB_DOCS_REVIEW] if real_github_profile else [SYSROOT_REVIEW]
+        profiles = {"sysroot-wire": sysroot_profile}
         if real_github_profile:
-            review = stack.root / GITHUB_DOCS_REVIEW
-            review.touch()
-            migrator = settings["services"]["migrate"]
-            migrator["image"] = f"docs-mcp-phase6-sync:{tag}"
-            migrator["environment"] = {
-                key: settings["services"]["sync"]["environment"][key]
-                for key in ("DOCS_MCP_PHASE6_UPSTREAM", "DOCS_MCP_PHASE6_UPSTREAM_CA")
-            }
-            migrator["volumes"].append({
-                "type": "bind", "source": str(review), "target": GITHUB_REVIEW_MOUNT, "read_only": True,
-            })
-        override.write_text(json.dumps(settings))
-        certificates(stack, builder_image, real_github_profile)
+            profiles["github-real"] = real_github_profile
+        configure_builders(stack, override, tag, builder_image, profiles, review_files)
 
     with phase2.stack(tag, control=True, fixture_setup=lambda root: fixture(root, bool(github_image)), rustdoc_runner=True,
                       configure_stack=configure) as (stack, upstream, approval_file, endpoint):
@@ -715,6 +1104,13 @@ def transcript(tag, builder_image, github_image, backup_path, rollback_path):
                                          WHERE source_id = '{DENIED_SOURCE}'""") == "builder_invalid_artifact"
             print("Confined Cargo and synthetic generated builders published valid exact locators", flush=True)
 
+        sysroot_policy = phase5.policy("sha1")
+        sysroot_policy.update(optional_refs=[SYSROOT_REF], prefixes=[])
+        phase2.register(stack, approval_file, sysroot_policy)
+        sysroot_generation = phase5.publish_registered(stack, endpoint, "sha1", 0)
+        qualify_sysroot_wire(stack, upstream, approval_file, wire, config, tls,
+                             sysroot_policy["repository"], sysroot_generation, sysroot_profile)
+
         github_snapshot = None
         if real_github_profile:
             with supervisor(stack, github_image, preflight="github-real", runtime_profile="github-docs") as build:
@@ -806,6 +1202,10 @@ def restore(tag, backup_path, digest, request, expected, legacy, github_snapshot
         assert source(wire, HOSTED_SOURCE) is None
         assert wire.call("markdown.read", legacy)["data"] == "historical α Markdown"
         assert source(wire, GITHUB_SOURCE) and source(wire, SYSROOT_SOURCE)
+        check_sysroot_invisible(stack, wire, SYSROOT_VALIDATION_SOURCE)
+        assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_jobs "
+                                 f"WHERE source_id = '{SYSROOT_VALIDATION_SOURCE}' AND state = 'succeeded' "
+                                 "AND reason = 'sysroot_artifacts_verified'") == "1"
         if github_snapshot:
             github_request, github_expected, github_artifact = github_snapshot
             assert wire.call("markdown.read", github_request) == github_expected
@@ -834,13 +1234,24 @@ if __name__ == "__main__":
     parser.add_argument("--image-tag", required=True)
     parser.add_argument("--builder-image", required=True)
     parser.add_argument("--github-docs-image", help="local GitHub Docs fixture image digest reference")
+    parser.add_argument("--sysroot-image", help="local Rust 1.100.1 sysroot image digest reference")
+    parser.add_argument("--rust-release-repository", type=Path, help="reviewed bare Rust release clone")
+    parser.add_argument("--rust-backtrace-repository", type=Path, help="reviewed bare backtrace clone")
+    parser.add_argument("--sysroot-only", action="store_true", help="run only the two real release attempts")
+    parser.add_argument("--sysroot-rollback-tag", help="prior schema 10 Sync and Serve image tag")
     parser.add_argument("--legacy-tag")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="docs-mcp-rustdoc-restore-") as tmp:
-        backup = Path(tmp) / "backup"
-        baseline = Path(tmp) / "baseline"
-        digest, request, expected, legacy, baseline_digest, github_snapshot = transcript(
-            args.image_tag, args.builder_image, args.github_docs_image, backup, baseline)
-        restore(args.image_tag, backup, digest, request, expected, legacy, github_snapshot)
-        if args.legacy_tag:
-            rollback(args.image_tag, args.legacy_tag, baseline, baseline_digest, legacy)
+    release_inputs = (args.sysroot_image, args.rust_release_repository, args.rust_backtrace_repository)
+    if (args.sysroot_only or args.sysroot_rollback_tag or any(release_inputs)) and not all(release_inputs):
+        parser.error("real sysroot qualification requires the image, release repository and backtrace repository")
+    if not args.sysroot_only:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="docs-mcp-rustdoc-restore-") as tmp:
+            backup = Path(tmp) / "backup"
+            baseline = Path(tmp) / "baseline"
+            digest, request, expected, legacy, baseline_digest, github_snapshot = transcript(
+                args.image_tag, args.builder_image, args.github_docs_image, backup, baseline)
+            restore(args.image_tag, backup, digest, request, expected, legacy, github_snapshot)
+            if args.legacy_tag:
+                rollback(args.image_tag, args.legacy_tag, baseline, baseline_digest, legacy)
+    if all(release_inputs):
+        qualify_real_sysroot(args.image_tag, args.builder_image, *release_inputs, rollback_tag=args.sysroot_rollback_tag)

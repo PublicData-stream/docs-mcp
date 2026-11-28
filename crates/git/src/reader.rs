@@ -76,6 +76,13 @@ pub fn spawn_search_worker(
 }
 
 impl Reader {
+    /// A sysroot input is read under an approved generation fence, in ordinary
+    /// bounded batches, with a dedicated total export deadline.
+    pub fn with_sysroot_export_deadline(mut self) -> Self {
+        self.deadline = Instant::now() + Duration::from_secs(480);
+        self
+    }
+
     pub fn open(location: Location, format: ObjectFormat) -> io::Result<Self> {
         let deadline = Instant::now() + WALL_LIMIT;
         let fence = match location {

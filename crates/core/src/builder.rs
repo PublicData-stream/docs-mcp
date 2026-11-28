@@ -16,6 +16,15 @@ pub const DOCS_RS_REVISION: &str = "f2201305fdb6da6a980bbe4ff5176d14e5030bc4";
 pub const GITHUB_DOCS_REVISION: &str = "6dd875c27b0a1262bb71679e979059c80ff8de72";
 pub const GITHUB_DOCS_IMPLEMENTATION: &str = "github-docs-1";
 pub const GITHUB_DOCS_TOOLCHAIN: &str = "node-26_13_1-npm-11_20_0";
+pub const SYSROOT_IMPLEMENTATION: &str = "rust-sysroot-1";
+pub const SYSROOT_TOOLCHAIN: &str = "rust-1_100_1";
+pub const SYSROOT_RELEASE: &str = "1.100.1";
+pub const SYSROOT_FORMAT: u32 = 61;
+pub const SYSROOT_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
+pub const SYSROOT_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
+pub const SYSROOT_MANIFEST: &str = "sysroot-manifest.json";
+pub const SYSROOT_MANIFEST_BYTES: usize = 256 * 1024;
+const SYSROOT_CRATE_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -66,8 +75,24 @@ impl Profile {
         Ok(digest(&serde_json::to_vec(self)?))
     }
 
+    pub fn sysroot(&self) -> bool {
+        self.builder == Builder::RustSysrootRustdoc
+            && self.implementation == SYSROOT_IMPLEMENTATION
+            && self.toolchain == SYSROOT_TOOLCHAIN
+    }
+
     pub fn execution_seconds(&self) -> i32 {
-        if self.github_docs() { 1800 } else { 1050 }
+        if self.sysroot() {
+            5400
+        } else if self.github_docs() {
+            1800
+        } else {
+            1050
+        }
+    }
+
+    pub fn transfer_seconds(&self) -> u64 {
+        if self.sysroot() { 240 } else { 90 }
     }
 
     pub fn artifacts(&self) -> &'static [(&'static str, usize)] {
@@ -76,9 +101,10 @@ impl Profile {
             _ if self.implementation == "synthetic-1" => &[("projection.json", 40 * 1024 * 1024)],
             Builder::GithubDocs => &[("documents.json", 40 * 1024 * 1024)],
             Builder::RustSysrootRustdoc => &[
-                ("alloc.json", 128 * 1024 * 1024),
-                ("core.json", 128 * 1024 * 1024),
-                ("std.json", 128 * 1024 * 1024),
+                (SYSROOT_MANIFEST, SYSROOT_MANIFEST_BYTES),
+                ("alloc.json", SYSROOT_CRATE_BYTES),
+                ("core.json", SYSROOT_CRATE_BYTES),
+                ("std.json", SYSROOT_CRATE_BYTES),
             ],
         }
     }
@@ -94,6 +120,9 @@ impl Profile {
             || (self.builder == Builder::GithubDocs
                 && self.implementation != "synthetic-1"
                 && !self.github_docs())
+            || (self.builder == Builder::RustSysrootRustdoc
+                && self.implementation != "synthetic-1"
+                && !self.sysroot())
         {
             return Err("invalid documentation builder profile".into());
         }
@@ -101,7 +130,7 @@ impl Profile {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub name: String,

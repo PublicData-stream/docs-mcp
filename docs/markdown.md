@@ -187,6 +187,87 @@ readback preserve GitHub attribution, the content license, the source commit,
 and the modification notice. Per-document metadata includes the canonical
 upstream URL and language. [Upstream license scope](https://github.com/github/docs/blob/6dd875c27b0a1262bb71679e979059c80ff8de72/README.md#license)
 
+## Validate a Rust sysroot build
+
+Use this procedure for the validation-only `rust_sysroot_rustdoc` profile.
+It builds public `std`, `core`, and `alloc` Rustdoc JSON for Rust 1.100.1
+on `x86_64-unknown-linux-gnu`. Start with the signed release tag
+`refs/tags/1.100.1` and peeled commit
+`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf` in an active, separately approved
+Git generation. The Git exploration approval must cover the reviewed
+source paths. Git acquisition uses the existing repository limits.
+
+Follow the [sysroot provisioning procedure](../scripts/rustdoc/sysroot/README.md)
+to prepare the pinned image. Set its runner profile's `builder` to
+`rust_sysroot_rustdoc`, `contract` to `1`, `implementation` to
+`rust-sysroot-1`, and `toolchain` to `rust-1_100_1`. Fill `image_digest`
+and `provision_manifest` with the image's recorded SHA-256 hex digests.
+Use the same dedicated host identity,
+certificate, and root-owned slot arrangement described in the
+[runner procedure](#provision-the-dedicated-git-runner), with the slot's
+`--runtime-profile rust-sysroot`. Run the inventory tool against local Git
+object stores for the exact signed Rust release and the approved backtrace
+Gitlink. Review the inventory, source rights, and notices before validating
+the build.
+
+Rust and backtrace use MIT or Apache-2.0 with file-level exceptions in the
+Rust tree. Consult the release's `COPYRIGHT`, `REUSE.toml`, license metadata,
+and standard-library copyright report. Preserve applicable notices when
+reviewing origins for Phase 4. Vendored build dependencies confer no
+publication grant. [Rust release copyright](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/COPYRIGHT)
+
+~~~sh
+python3 -B scripts/rustdoc/sysroot_review.py \
+  --rust "$rust_git" --backtrace "$backtrace_git" --profile "$profile_file" \
+  > "$manifest_file"
+~~~
+
+In the approval, set `input.kind` to `rust_sysroot_rustdoc`,
+`input.api_scope` to `public_std`, and record `repository_id`, `reference`,
+`commit_oid`, `approved_generation`, `release`, and `target`.
+Set `profile_sha256` to the reviewed manifest's profile fingerprint and
+`review_sha256` to the SHA-256 of the inventory. Include the reviewer,
+license evidence, notice, and paired grants using the usual approval
+structure. A new generation, profile, or input inventory needs a new
+source ID.
+
+~~~sh
+docker compose --profile operator run --rm --no-deps \
+  -v "$approval_file:/approval.json:ro" -v "$manifest_file:/review.json:ro" migrate \
+  --validate-rust-sysroot --approval-file /approval.json --manifest-file /review.json \
+  --request-id "$request_id"
+docker compose exec -T sync docs-mcp-sync --markdown-status --source "$source_id"
+~~~
+
+Retry a lost command response with the same request UUID and approval.
+Use a new UUID to request a fresh build after the prior job settles.
+Validation succeeds with reason `sysroot_artifacts_verified` and reports
+the verified compiler, format, crate names, byte counts, and SHA-256 digests.
+Raw files are discarded. Validation jobs and their results stay outside the
+published MCP catalog. Revoke queued work with `--revoke-markdown-source`
+and drain the active lease before reverting to earlier schema 10 binaries.
+
+### Sysroot artifact contract
+
+Runner protocol 2 carries the ordered set `sysroot-manifest.json`,
+`alloc.json`, `core.json`, and `std.json`. The manifest's version is 1.
+It binds the build key, input bundle digest, exact release, commit, target,
+format, and tool versions to each crate artifact's name, byte count, and
+SHA-256. Sync independently checks each crate for the local public module
+root, target, format 61, and `includes_private=false`. Rustdoc item IDs
+are local to one JSON file. Phase 4 must resolve cross-crate references
+using verified crate identities and paths.
+
+Source span filenames resolve through the reviewed inventory. Accept a
+repository-relative path or the deterministic `/work/run/workspace/`
+prefix and distinguish the pinned `library/backtrace` origin from the
+parent repository. Resolve internal parent components only through reviewed
+directories. Unmapped spans have no publication provenance.
+The transport limits are 512 MiB for the input and for aggregate output,
+192 MiB per crate, and 256 KiB for the result manifest.
+The [builder integration probe](../scripts/rustdoc/integration.py) generates
+a synthetic schema-61 crate set in `synthetic_artifacts` for contract tests.
+
 ## Provision the dedicated Git runner
 
 Use a dedicated non-root Linux service identity with access to its explicitly
