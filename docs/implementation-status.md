@@ -1439,3 +1439,73 @@ The Compose projects, builder containers and slots, local test image tags,
 SDK fixture, and disposable Minikube profile were removed. Sanitized logs
 remain under `/tmp`. This evidence covers the native amd64 rootful builder and
 the separate Restricted Minikube read path.
+
+## Offline Rust sysroot builder
+
+Work-package Phase 3 validates the public `alloc`, `core`, and `std` Rustdoc
+JSON for Rust 1.100.1 on `x86_64-unknown-linux-gnu`. The source is the signed
+`1.100.1` tag peeled to `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`. The
+builder image uses the release-matched compiler, the pinned
+`library/backtrace` Gitlink, and 609 checksum-verified registry archives
+totaling 114,207,253 bytes. The patched release bootstrap ran with stage 0
+and the pure Rust compiler builtins. Its Rustdoc invocation rejects private
+and hidden documentation flags.
+
+- The locked offline Rust gate passed with the workspace compiler 1.100.0
+  and `CARGO_TARGET_DIR=/tmp/rust/target`. The Python supervisor and
+  provisioning suites passed 16 tests. Shell syntax, workflow lint,
+  documentation links and diff checks passed.
+- Native rootful Compose passed the synthetic multi-file protocol,
+  profile-bound admission, stale and duplicate attempts, corrupt, missing
+  and truncated artifacts, unsupported format and target, retry, and
+  revocation during upload. It exercised the existing confined Cargo,
+  hosted Rustdoc and generated Markdown behavior. An independent schema 10
+  restore preserved the catalog and validation job status. The first run
+  used a fixture Sync image built before the annotated-tag admission check.
+  The full replay passed after rebuilding that image.
+- Native rootful Docker 29.10.1 on Linux amd64 (kernel 7.0.0-44-generic)
+  used cgroup v2 with systemd, enforcing AppArmor and an ext4 scratch slot.
+  The observed OCI manifest was
+  `sha256:1e165fbb618452837b0d186186cdf0f4170485b3ddd29a3e89dbc4923c4436ce`
+  with provisioning manifest
+  `c939144f4ec5e875b79d6dc63a0e81a4dae0b8a9cbab3733ddf89468b6eafa74`.
+  The probe verified the effective non-root workload identity, offline
+  network boundary, disk exhaustion, escalation denial, and the independent
+  cgroup watchdog. The release review exported 18,002 Rust files with
+  153,586,286 content bytes and five materialized links. The staged
+  backtrace inventory held 102 files and 358,116 bytes. The compressed
+  release toolchain components totaled 127,241,752 bytes.
+- Two fresh jobs passed the normal Sync mTLS lease and completion checks.
+  Both emitted public JSON format 61 for the pinned target. The workloads
+  took 23.754 s and 23.598 s. The larger observations were 51.574 CPU seconds,
+  3,890,544,640 bytes of peak memory, 1,251,815,424 bytes of scratch, and
+  22,877 inodes. Both jobs produced identical raw crate JSON and manifest
+  digests. The JSON contains 5,142 `alloc`, 61,850 `core`, and 10,933
+  `std` item index entries.
+- Both jobs reached `sysroot_artifacts_verified` with zero publications
+  and zero build receipts. After revocation and draining, rollback to
+  `6665ac4` Sync and Serve on the same schema 10 catalog preserved both
+  terminal jobs and the existing MCP contract.
+- The Restricted Minikube read-side probe passed on Minikube 1.39.0,
+  rootless Docker 29.10.1, Kubernetes 1.37.0, and containerd 2.3.4. It
+  exercised both Git object formats, migrated schema 9 Markdown reads,
+  and GitHub Docs discovery and provenance using
+  `scripts/phase5/minikube.py --markdown-catalog`.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `alloc.json` | 5,332,678 | `7156f5d812eee8ee04830b19d99fb137979f4426e8f029043f3f6ba7531baa19` |
+| `core.json` | 72,190,404 | `1b0e3920290bb3dce713c3754023dbd9c5c84f169a5e97515e7878fb7e8dd941` |
+| `std.json` | 10,897,897 | `66805793f16ff14061959e44f9ff18b96c687074db0c162e947093c844ee6e45` |
+
+Application and builder changes are in `fce8d81` and `f4a2f4a`. The native
+probe used `scripts/rustdoc/integration.py` for synthetic qualification
+and `--sysroot-only --sysroot-image --rust-release-repository
+--rust-backtrace-repository --sysroot-rollback-tag` for real qualification.
+The real probe seeded the verified release objects into a disposable
+generation before restarting the standard Sync binary. Full-history ingestion
+through the ordinary Git scheduler remains unqualified. Raw JSON stayed in
+temporary work areas, and live source enrollment remains an operator action.
+Scoped Compose resources, the ext4 slot, fixture image tags, acquisition
+inputs, and the disposable Minikube profile were removed. Qualification logs
+remain under `/tmp`.
