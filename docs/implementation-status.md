@@ -1582,3 +1582,142 @@ built from `16a443e`.
 The Minikube run used `scripts/phase5/minikube.py --markdown-catalog`.
 The disposable Compose stacks, Minikube profiles, test image tags, build
 inputs and SDK fixtures were removed. Qualification logs remain under `/tmp`.
+
+## Documentation builder integration
+
+Work-package Phase 5 targets catalog schema 11 on native Linux amd64 with
+rootful Docker 29.10.1, cgroup v2 with systemd, seccomp, enforcing AppArmor,
+and ext4-backed scratch under `/tmp`. The supervisor uses the configured
+local Docker socket. The workloads share the host kernel and run as
+`12001:12001` with the default host UID mapping. The rootful socket conveys
+host-root authority even when the supervisor runs under a dedicated account.
+
+The native synthetic replay passed on application revision `c0e0678`. The
+schema 11 backup restored into fresh volumes and matched legacy and generated
+locators, notices, denials, document digests, provenance, and builder receipts.
+Schema 9 and 10 backups restored with matching binaries from `82615d2` and
+`16a443e`. The schema 9 runtime kept executable builds paused. A separate
+probe revoked a sysroot publication while holding a valid pagination cursor.
+The exact locator and cursor were denied both before and after Sync restarted
+and pruned the snapshot, documents, and receipts. The earlier work-package
+entries record the pinned upstream runs. A new upstream replay requires
+separate approval.
+
+| Source | Observed synthetic evidence |
+| --- | --- |
+| Git Markdown | Native Git context, exact byte reads and generated-source interoperability. |
+| Git Rustdoc | Offline packaging and vendoring in the Cargo workload, mTLS handoff and exact Markdown read. |
+| Hosted Rustdoc | Exact coordinates, refresh, retained snapshot read, unchanged artifact and revocation. |
+| GitHub Docs | Two offline renderer jobs on reviewed synthetic articles returned the same artifact SHA-256 `1b43cd532ec6a93f2ab57144e4532077030e23751fcf45782aac5061ae9dba46`. The probe verified contributor grants, canonical URL, attribution, excluded paths and Korean byte readback. |
+| Rust sysroot | Two disposable container jobs returned all four artifacts and reused canonical snapshot `fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a`. The format-61 fixtures exercise the production runner and projection with synthetic crate data. Each job recorded 2,220,032 scratch bytes, 35 scratch inodes, and 364 ms of execution. |
+
+The pinned GitHub Docs provisioning inputs were revision `6dd875c27b0a`,
+Node 26.13.1, npm 11.20.0, and 1,088 verified registry archives. The Cargo
+workload used `nightly-2026-11-25`. The synthetic sysroot receipt carries the
+`1.100.1` and `x86_64-unknown-linux-gnu` contract coordinates.
+
+| Verified object | SHA-256 |
+| --- | --- |
+| GitHub Docs workload OCI manifest | `065192e351be7b3411e74e0df543ac03d35ad390f0bf2f4dc30745bb0c065735` |
+| GitHub Docs fixture snapshot | `af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c` |
+| Cargo workload OCI manifest | `2a5dd4e22e854dcf0b57a151f821171abbe72c6dc0854170daa290d8587ad791` |
+| Synthetic sysroot workload OCI manifest | `a8233975e159ff83025c0bf242555e0884e47bea947bc32723af57a08767ab04` |
+| Synthetic sysroot raw result manifest | `eb893cd3700b968b7e7f9743badd943ccace12860d6f274c8791f6fdbc47612d` |
+| Schema 11 backup manifest | `ed65542f34f4df04308e6419873ca27351aee126413d82cf051735970051798e` |
+
+The Git-backed fixtures used Cargo and Git Markdown commit
+`a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180`,
+GitHub Docs commit
+`fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11`,
+and sysroot commit `f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a`.
+
+The container preflights checked the configured daemon and effective UID,
+GID, groups, cgroup settings, seccomp, AppArmor, and read-only mounts. They
+rejected an unapproved daemon and a synthetic image in production mode.
+Each profile passed escalation denial, scratch exhaustion, and watchdog
+termination. Wire probes covered profile-bound admission, lost and expired
+leases, invalid results, paired grants, and revocation during result upload.
+The scoped tests used the default non-remapped rootful profile. Optional
+rootless and remapped builder operation and a daemon restart remain
+unqualified.
+
+The serial native Compose run passed repository Phases 0–7 after replaying
+Phase 2. Its first run timed out in the one-shot approval registration
+before reaching its assertions. The failed project's Docker and firewall
+resources were gone after teardown. The isolated replay passed with the
+same images and harness, including the alternate HTTPS host.
+Both Restricted Minikube smokes passed on
+Minikube 1.39.0 with Kubernetes 1.37.0 and the rootless Docker driver.
+Phase 5 served migrated Markdown, GitHub Docs, and the sysroot fixture.
+Phase 7 verified feed-to-MCP publication and worker denials. Both disposable
+profiles were deleted.
+
+The locked Rust gate passed on the updated workspace. The Python builder
+and provisioning suites passed 17 tests. The pinned GitHub Docs image
+passed three Node adapter tests. All 15 release-helper tests passed,
+including the Docker and Skopeo loopback cases. The workflow lint, tracked Markdown
+links, schema validation of the captured MCP exchanges, shell syntax, and
+diff checks also passed.
+
+The native amd64 release gate reproduced the four OCI role manifests in
+independent BuildKit instances at `c0e0678`. The exact-image restore
+upgraded the populated schema 7 fixture to schema 11, verified private
+OxiBelt ingress and prior PostgreSQL data-directory compatibility, and
+restored the schema 11 glob approval with path denials. Trivy 0.76.2 used
+the 2026-11-28 13:03 UTC vulnerability database. The exact image package
+scans returned zero high or critical findings. RustSec reported zero for
+the workspace and ripgrep and 17 for the pinned OxiBelt lockfile. The
+signed native OxiBelt SBOM lacked the compiled Cargo dependency graph.
+Those two OxiBelt audit blockers still prevent release qualification.
+
+The separate Trivy scans retained vulnerability JSON and CycloneDX
+inventories for the exact workload images. The scanner reported the
+following package findings with the same vulnerability database.
+
+| Workload image | High | Critical |
+| --- | ---: | ---: |
+| Cargo | 199 | 3 |
+| GitHub Docs | 208 | 3 |
+| Synthetic sysroot | 199 | 3 |
+
+All three images reported critical findings for `libxml2` and
+`libxml2-dev` (`CVE-2026-6653`) and `openssh-client` (`CVE-2026-60002`).
+These findings require disposition before deployment of the affected
+builder images. The synthetic sysroot scan covers the fixture image. The
+upstream Rust workload image needs an exact-image audit with its next
+authorized build.
+
+Reproduce the synthetic gate with `scripts/phase8/fixtures.sh TAG
+--current-only` and the full options in the
+[Markdown qualification procedure](markdown.md#qualification). The Compose
+and Minikube checks use `scripts/phase8/qualify.sh`,
+`scripts/phase5/minikube.py --markdown-catalog`, and
+`scripts/phase7/minikube.py`. The native release gate uses
+`scripts/phase8/images.py`, `scripts/phase8/integration.py`, and
+`scripts/phase8/audit.py` with the same OCI receipt. The
+[rollback procedure](deployment.md#upgrade-and-rollback) requires matching
+binaries and a verified backup in fresh volumes.
+
+The defensive static review identified scratch ancestry and stable-byte
+verification issues, corrected in `db53d0b` alongside an executable lease
+transition fix. The Codex Security workbench could not checkpoint the scan
+because a managed output ancestor was group-writable without the sticky bit.
+Static review also identified qualifications for the current sysroot
+projection. Its source scan can miss docstring contributors outside the
+recognized `include_str!` form and nearby source window. Generated index
+links reflect individually authorized child routes and still need qualification
+against the paired grant for the index destination. The review did not
+establish either issue in the pinned upstream corpus. Keep publication under
+reviewed inputs and resolve those cases before expanding the approved scope.
+
+Scoped cleanup removed the test image tags, Compose projects, firewall
+tables, Minikube profiles, scratch slots, staged provisioning and rollback
+inputs, and client fixture. Sanitized receipts, logs, and audit inventories
+remain in the qualification evidence directory under `/tmp`. Fresh
+real-upstream builds were outside this run's authorization.
+
+Before enabling sources, review and provision the exact GitHub Docs revision
+and its English Get started partition and the signed Rust 1.100.1 release
+for `x86_64-unknown-linux-gnu`. Obtain separate approval for the reviewed
+inputs, output grants, builder profiles, and disposable upstream replays.
+The existing private ingress and migration procedure govern later enrollment.
