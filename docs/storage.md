@@ -42,7 +42,7 @@ Run the one-shot `migrate` Compose service with its dedicated migrator
 credential. The runner applies the foundation migration and then applies
 pending catalog migrations in a transaction under the same advisory key.
 It checks for an ordered, supported migration history and applies migrations
-through `0009`. Reapplying the command preserves existing generations
+through `0010`. Reapplying the command preserves existing generations
 and ref snapshots. Take a coordinated backup before an upgrade.
 [Deployment rollback procedure](deployment.md#upgrade-and-rollback)
 

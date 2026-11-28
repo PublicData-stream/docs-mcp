@@ -175,7 +175,7 @@ def rehearse(tag, source):
         for repository, (raw, expected) in records.items():
             assert read(old, repository, raw) == expected
         assert next_refs(old, cursor_args, new_cursor) == expected_refs
-        print("Populated docs-mcp cutover to schema 9 and schema 7 backup rollback passed", flush=True)
+        print("Populated docs-mcp cutover to schema 10 and schema 7 backup rollback passed", flush=True)
 
 
 if __name__ == "__main__":

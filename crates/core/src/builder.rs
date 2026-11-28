@@ -1,0 +1,113 @@
+//! Identity and artifact contracts shared by the executable Markdown pipeline.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Result,
+    markdown::{Input, digest, valid_digest},
+};
+
+pub const PROTOCOL: u8 = 2;
+pub const CONTRACT: u8 = 1;
+pub const BUNDLE_BYTES: usize = 256 * 1024 * 1024;
+pub const CARGO_TARGET: &str = "x86_64-unknown-linux-gnu";
+pub const CARGO_TOOLCHAIN: &str = "nightly-2026-11-25";
+pub const DOCS_RS_REVISION: &str = "f2201305fdb6da6a980bbe4ff5176d14e5030bc4";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Builder {
+    GitRustdoc,
+    GithubDocs,
+    RustSysrootRustdoc,
+}
+
+impl Builder {
+    pub fn from_input(input: &Input) -> Option<Self> {
+        match input {
+            Input::GitRustdoc { .. } => Some(Self::GitRustdoc),
+            Input::GithubDocs { .. } => Some(Self::GithubDocs),
+            Input::RustSysrootRustdoc { .. } => Some(Self::RustSysrootRustdoc),
+            Input::DocsrsRustdoc { .. } => None,
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::GitRustdoc => "git_rustdoc",
+            Self::GithubDocs => "github_docs",
+            Self::RustSysrootRustdoc => "rust_sysroot_rustdoc",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub builder: Builder,
+    pub contract: u8,
+    pub image_digest: String,
+    pub implementation: String,
+    pub toolchain: String,
+    pub provision_manifest: String,
+}
+
+impl Profile {
+    pub fn artifacts(&self) -> &'static [(&'static str, usize)] {
+        match self.builder {
+            Builder::GitRustdoc => &[("rustdoc.json", crate::markdown::JSON_BYTES)],
+            _ if self.implementation == "synthetic-1" => &[("projection.json", 40 * 1024 * 1024)],
+            Builder::GithubDocs => &[("documents.json", 40 * 1024 * 1024)],
+            Builder::RustSysrootRustdoc => &[
+                ("alloc.json", 128 * 1024 * 1024),
+                ("core.json", 128 * 1024 * 1024),
+                ("std.json", 128 * 1024 * 1024),
+            ],
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.contract != CONTRACT
+            || !valid_digest(&self.image_digest)
+            || !valid_digest(&self.provision_manifest)
+            || !crate::markdown::slug(&self.implementation)
+            || !crate::markdown::slug(&self.toolchain)
+            || (self.builder == Builder::GitRustdoc
+                && (self.toolchain != CARGO_TOOLCHAIN || self.implementation != DOCS_RS_REVISION))
+        {
+            return Err("invalid documentation builder profile".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub name: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Serialize)]
+pub struct BuildIdentity<'a> {
+    pub profile: &'a Profile,
+    pub source_id: &'a str,
+    pub markdown_policy: i64,
+    pub repository: String,
+    pub generation: i64,
+    pub git_policy: i64,
+    pub object_format: &'a str,
+    pub commit_oid: String,
+    pub coordinates: &'a Input,
+    pub bundle_sha256: &'a str,
+    pub converter_version: u8,
+}
+
+impl BuildIdentity<'_> {
+    pub fn key(&self) -> Result<String> {
+        let mut bytes = b"docs-mcp-build-identity-v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(self)?);
+        Ok(digest(&bytes))
+    }
+}

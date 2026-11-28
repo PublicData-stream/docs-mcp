@@ -71,6 +71,7 @@ pub async fn process(
                             artifact: &artifact,
                             docs: &docs,
                             etag: etag.as_deref(),
+                            receipt: None,
                         },
                     )
                     .await?;

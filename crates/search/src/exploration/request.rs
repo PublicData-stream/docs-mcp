@@ -271,6 +271,16 @@ pub enum MarkdownSource {
         source_id: String,
         snapshot_digest: String,
     },
+    GithubDocs {
+        source_id: String,
+        snapshot_digest: String,
+        context: Context,
+    },
+    RustSysrootRustdoc {
+        source_id: String,
+        snapshot_digest: String,
+        context: Context,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

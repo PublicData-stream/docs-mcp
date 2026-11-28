@@ -28,6 +28,6 @@ separate license terms. [GitHub Docs upstream license summary](https://github.co
 Rustdoc sources require explicit standing approval for acquisition and
 output. A matching source-path and Markdown-path pair grants the derived
 document. Git approvals cover the exported workspace and dependency-influenced
-prose. A dedicated build guest receives only those job inputs. Hosted
+prose. A dedicated offline builder container receives only those job inputs. Hosted
 approvals bind an exact release, target, and Rustdoc format.
-[Markdown source approval](../markdown.md#approve-and-schedule-sources)
+[Markdown source approval](../markdown.md#approve-and-schedule-sources) · [Builder isolation and provenance](0006-documentation-builders.md)

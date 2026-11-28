@@ -1,7 +1,7 @@
 # Markdown sources
 
 The private MCP endpoint serves ordinary Git Markdown, Markdown built from
-approved Git ref tips with the docs.rs builder, and Markdown from exact
+approved Git ref tips with a docs.rs-compatible offline Cargo builder, and Markdown from exact
 docs.rs releases. Rustdoc output preserves the public item's Markdown
 docstring. The result carries the item name, source path, source line, and
 reviewed notice separately.
@@ -130,66 +130,103 @@ docker compose --profile operator run --rm --no-deps migrate \
 The job status provides durable failure codes and retry information.
 Revocation and supersession deny new reads and continuations immediately.
 The scheduler cancels stale jobs and Sync rejects their results at publication.
-Keep the migrator and all roles on the same revision. To roll back the schema,
-restore a verified schema 8 backup into fresh volumes and start the previous
-binaries. Schema 9 backups include the Markdown snapshot and document digests.
+Keep the migrator and all roles on the same revision. Before upgrading,
+stop assigning executable jobs and drain active attempts, then take and
+verify a schema 9 backup. Schema 10 cancels the authority of any remaining
+old runner leases and retains their retry counts. Resume with the matched
+Sync image and supervisor. Use the [rollback procedure](deployment.md#upgrade-and-rollback)
+with fresh volumes and keep executable jobs paused while running the
+schema 9 binaries.
 
 ## Provision the dedicated Git runner
 
-Use a dedicated Linux runner with QEMU and a disposable qcow2 guest. The
-attached Docker daemon lives inside the guest. Provision the guest with
-Python, Cargo and rustup launchers, a rootless Docker daemon, and a
-digest-pinned docs.rs build image. Install the adapter from the pinned
-upstream Git checkout with `scripts/rustdoc/prepare-builder.sh`. Preserve the
-upstream notices with the installed binary. Record the image digest in
-`/etc/docs-mcp-rustdoc-image`. Under the dedicated guest account, run
-`docs-mcp-build --prepare` while provisioning to seed the Rustwide workspace
-at `/opt/rustwide` with the pinned nightly and target. The adapter uses a checksum-verified Rustwide
-patch so job startup checks the preinstalled tools without updating them.
-It vendors the approved dependency archives offline before the builder
-mounts Cargo home read-only. Give that account
-ownership of the Rustwide workspace. Seal the guest image after preparation.
+Use a dedicated non-root Linux service identity with access to its explicitly
+configured native rootful Docker Unix socket. Reserve numeric UID/GID
+`12001:12001` for workloads on the builder host. This profile requires
+cgroup v2 with the systemd driver, Docker's built-in seccomp and enforcing
+`docker-default` AppArmor policy. The supervisor checks the exact daemon ID
+and Engine version before admission. The [builder decision](decisions/0006-documentation-builders.md)
+records the trust boundary and residual risks.
 
-Copy `scripts/rustdoc/guest.py` and `wire.py` to `/opt/docs-mcp-rustdoc`
-inside the guest. Enable the supplied `docsrs-builder.service` as a user
-service alongside the rootless Docker user service. Give this account access
-to the char device named `docs-mcp.rustdoc` through a udev rule for
-`SUBSYSTEM=="virtio-ports"` and `ATTR{name}=="docs-mcp.rustdoc"`. Enable
-linger for the guest user to start both services at boot. Leave the guest
-image without any service credentials or runner-control keys.
+Build the reviewed image for `linux/amd64` during trusted provisioning.
+Preload it on the selected daemon and record its OCI manifest digest.
+Use a digest reference from `RepoDigests` in the runner configuration.
 
-Mount `rustdoc-server.crt`, `rustdoc-server.key`, and the dedicated
-`rustdoc-client-ca.crt` as Sync-only secrets. Set
-`DOCS_MCP_RUSTDOC_RUNNER_BIND` to the private Sync control address on port
-8785. Use `scripts/phase2/egress.py install` with the project firewall
-inputs and `--control --rustdoc-runner` to permit the Compose host to
-reach this one listener. For a separate runner host, forward the private
-listener through a restricted SSH tunnel to the Compose host. Keep
-certificate hostname verification enabled through the
-tunnel. Give the runner supervisor the client certificate and its key plus the
-CA that signs the Sync certificate.
+~~~sh
+docker --host unix:///run/docker.sock buildx build \
+  --platform linux/amd64 --provenance=false --load -t "$provisioning_tag" scripts/rustdoc
+docker --host unix:///run/docker.sock image inspect \
+  --format '{{index .RepoDigests 0}}' "$provisioning_tag"
+~~~
+
+The provisioning manifest is the SHA-256 of `scripts/rustdoc/nightly.sha256`.
+The runtime image labels and Sync runner profile bind that manifest and the
+image digest. The [pinned docs.rs argument construction](https://github.com/rust-lang/docs.rs/blob/f2201305fdb6da6a980bbe4ff5176d14e5030bc4/crates/lib/docs_rs_rustwide/src/args.rs)
+defines the Cargo compatibility behavior.
+
+Under the host service manager, run the scratch provisioner as root with
+restart on failure. Give it a canonical root-owned directory with mode
+`0711` on a local filesystem that can reserve 16 GiB. Choose one installation
+UUID and retain it across restarts. Give the supervisor a separate directory
+with mode `0700` and no other ownership ties to the workload UID. Supply the
+scratch service with the supervisor's actual numeric identity.
+
+~~~sh
+python3 -B scripts/rustdoc/slot.py --root "$scratch_root" --installation "$installation_uuid" \
+  --supervisor-uid "$supervisor_uid" --supervisor-gid "$supervisor_gid"
+~~~
+
+Mount `rustdoc-server.crt`, `rustdoc-server.key`, `rustdoc-client-ca.crt`,
+and `rustdoc-profiles.json` as Sync-only files under `/run/secrets`.
+Configure `DOCS_MCP_RUSTDOC_RUNNER_BIND` on the private Sync control address
+at port 8785. Use `scripts/phase2/egress.py install` with the project
+firewall inputs and `--control --rustdoc-runner` to permit the Compose host
+to reach this listener. For a separate runner host, forward through a
+restricted SSH tunnel with certificate hostname verification.
+
+In `rustdoc-profiles.json`, list objects with `certificate_sha256` (the
+hex SHA-256 of the client's leaf certificate in DER form) and a `profile`
+object. The supervisor loads that same profile object from its private
+configuration. A Cargo profile has these fields.
+
+~~~json
+{
+  "builder": "git_rustdoc",
+  "contract": 1,
+  "image_digest": "<64 lowercase hexadecimal digits>",
+  "implementation": "f2201305fdb6da6a980bbe4ff5176d14e5030bc4",
+  "toolchain": "nightly-2026-11-25",
+  "provision_manifest": "92881381804f8f12bb2c8b4b3b3faa5381ad8bbb2af5736179ee94649f2e4e5a"
+}
+~~~
+
+Run this under the dedicated supervisor identity. Run once with `--check`
+first to verify the actual container controls. Configure the supervisor
+service manager to restart on failure.
 
 ~~~sh
 python3 -B scripts/rustdoc/runner.py \
-  --host 127.0.0.1 --port "$tunnel_port" --server-name "$runner_tls_name" \
-  --ca "$server_ca" --cert "$client_cert" --key "$client_key" --image "$builder_image"
+  --host "$private_sync_address" --port 8785 --server-name "$runner_tls_name" \
+  --ca "$server_ca" --cert "$client_cert" --key "$client_key" \
+  --docker-socket /run/docker.sock --daemon-id "$daemon_id" --engine-version "$engine_version" \
+  --image "$builder_digest_ref" --profile "$profile_file" \
+  --slot-socket "$scratch_root/slot.sock" --state "$supervisor_state"
 ~~~
 
-The supervisor boots a fresh guest snapshot for each lease and sends the
-bounded bundle and receives JSON over a virtio serial channel. The guest has
-no NIC or shared host filesystem. The supervisor owns the link credentials.
-Only Sync can convert the returned artifact and commit a published snapshot.
+The supervisor creates a fresh container for each attempt. The scratch
+service clears the filesystem before reuse and kills an expired job's
+cgroup independently of the supervisor. An interrupted supervisor scopes
+startup cleanup to its installation label and slot. If cleanup fails, keep
+the slot unavailable until the owned container and mount have been checked.
 
 ## Qualification
 
-Use the [contributor workflow](../CONTRIBUTING.md) and the documented
-[Compose and Minikube prerequisites](deployment-prerequisites.md). Build
-the fixture images with `scripts/phase8/fixtures.sh TAG --current-only`.
-Run the synthetic Rustdoc probe with
-`sudo -n python3 -B scripts/rustdoc/integration.py --image-tag TAG`.
-By default, the probe submits synthetic Rustdoc JSON over the authenticated
-runner connection and checks publication and restore.
-Pass `--builder-image /tmp/.../builder.qcow2` to run the real pinned builder
-on the synthetic registry dependency. A locally built synthetic JSON artifact
-can exercise publication with `--builder-json`. Run the [Phase 5 smoke](mcp.md#qualification)
-to qualify Markdown reads on the normal MCP deployment under Minikube.
+Use the [contributor workflow](../CONTRIBUTING.md) and
+[deployment prerequisites](deployment-prerequisites.md). Build the
+fixture images with `scripts/phase8/fixtures.sh TAG --current-only`.
+Run the native Cargo and mock builder probe with
+`sudo -n python3 -B scripts/rustdoc/integration.py --image-tag TAG --builder-image DIGEST_REF`.
+Pass `--legacy-tag TAG` with matching schema 9 role images to rehearse rollback.
+Use the [Phase 5 smoke](mcp.md#qualification) with `--markdown-catalog` for
+the Restricted Minikube MCP deployment and the [implementation record](implementation-status.md)
+for observed builder results.

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
-    git::{BytePath, RefName, RepositoryId},
+    git::{BytePath, Oid, RefName, RepositoryId},
     path_glob::PathGlob,
 };
 
@@ -27,6 +27,8 @@ pub struct Approval {
     #[serde(default)]
     pub search: bool,
     pub grants: Vec<Grant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_origins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -44,6 +46,23 @@ pub enum Input {
         version: String,
         target: String,
         format: u32,
+    },
+    GithubDocs {
+        repository_id: String,
+        reference: String,
+        commit_oid: String,
+        locale: String,
+        product: String,
+        version: String,
+        page_families: Vec<String>,
+    },
+    RustSysrootRustdoc {
+        repository_id: String,
+        reference: String,
+        commit_oid: String,
+        release: String,
+        target: String,
+        api_scope: String,
     },
 }
 
@@ -69,59 +88,132 @@ impl Input {
         match self {
             Self::GitRustdoc { .. } => "git_rustdoc",
             Self::DocsrsRustdoc { .. } => "docsrs_rustdoc",
+            Self::GithubDocs { .. } => "github_docs",
+            Self::RustSysrootRustdoc { .. } => "rust_sysroot_rustdoc",
         }
     }
 
-    pub fn package_target(&self) -> (&str, &str) {
+    pub fn package_target(&self) -> Option<(&str, &str)> {
         match self {
             Self::GitRustdoc {
                 package, target, ..
             }
             | Self::DocsrsRustdoc {
                 package, target, ..
-            } => (package, target),
+            } => Some((package, target)),
+            _ => None,
+        }
+    }
+
+    pub fn git_coordinates(&self) -> Option<(&str, &str, Option<&str>)> {
+        match self {
+            Self::GitRustdoc {
+                repository_id,
+                reference,
+                ..
+            } => Some((repository_id, reference, None)),
+            Self::GithubDocs {
+                repository_id,
+                reference,
+                commit_oid,
+                ..
+            }
+            | Self::RustSysrootRustdoc {
+                repository_id,
+                reference,
+                commit_oid,
+                ..
+            } => Some((repository_id, reference, Some(commit_oid))),
+            Self::DocsrsRustdoc { .. } => None,
         }
     }
 }
 
 impl Approval {
     pub fn validate(&self) -> Result<Grants> {
-        let (package, target) = self.input.package_target();
         self.source_id.parse::<RepositoryId>()?;
         if self.policy_version < 1
-            || !slug(package)
-            || !slug(target)
+            || self
+                .input
+                .package_target()
+                .is_some_and(|(package, target)| !slug(package) || !slug(target))
             || [&self.reviewer, &self.license_evidence, &self.notice]
                 .iter()
                 .any(|value| value.trim().is_empty() || value.len() > 4096 || value.contains('\0'))
             || !(1..=64).contains(&self.grants.len())
+            || self.external_origins.len() > 64
+            || !self
+                .external_origins
+                .iter()
+                .all(|identity| valid_digest(identity))
+            || self
+                .external_origins
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
         {
             return Err("invalid Markdown source approval".into());
         }
+        if let Some((repository, reference, commit)) = self.input.git_coordinates() {
+            repository.parse::<RepositoryId>()?;
+            RefName::new(reference.as_bytes().to_vec())?;
+            if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+                || commit.is_some_and(|oid| {
+                    let format = match oid.len() {
+                        40 => crate::git::ObjectFormat::Sha1,
+                        64 => crate::git::ObjectFormat::Sha256,
+                        _ => return true,
+                    };
+                    Oid::parse(format, oid.as_bytes()).is_err()
+                })
+            {
+                return Err("invalid Markdown Git coordinates".into());
+            }
+        }
         match &self.input {
             Input::GitRustdoc {
-                repository_id,
-                reference,
-                workspace,
-                target,
-                ..
-            } => {
-                repository_id.parse::<RepositoryId>()?;
-                RefName::new(reference.as_bytes().to_vec())?;
-                if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
-                    || workspace.as_ref().is_some_and(|path| !clean_path(path))
-                    || target != "x86_64-unknown-linux-gnu"
-                {
-                    return Err("invalid Git Rustdoc build coordinates".into());
-                }
+                workspace, target, ..
+            } if workspace.as_ref().is_some_and(|path| !clean_path(path))
+                || target != "x86_64-unknown-linux-gnu" =>
+            {
+                return Err("invalid Git Rustdoc build coordinates".into());
             }
             Input::DocsrsRustdoc {
                 version, format, ..
-            } => {
-                if !exact_version(version) || *format != FORMAT {
-                    return Err("unsupported docs.rs release coordinates".into());
-                }
+            } if !exact_version(version) || *format != FORMAT => {
+                return Err("unsupported docs.rs release coordinates".into());
             }
+            Input::GithubDocs {
+                locale,
+                product,
+                version,
+                page_families,
+                ..
+            } if !slug(locale)
+                || !slug(product)
+                || !version.split('.').all(slug)
+                || version.len() > 128
+                || matches!(version.as_str(), "latest" | "stable" | "main")
+                || !(1..=16).contains(&page_families.len())
+                || !page_families.iter().all(|family| slug(family))
+                || page_families.windows(2).any(|pair| pair[0] >= pair[1]) =>
+            {
+                return Err("invalid GitHub Docs partition".into());
+            }
+            Input::RustSysrootRustdoc {
+                reference,
+                release,
+                target,
+                api_scope,
+                ..
+            } if !exact_version(release)
+                || release.contains(['-', '+'])
+                || reference.strip_prefix("refs/tags/") != Some(release)
+                || !slug(target)
+                || !slug(api_scope) =>
+            {
+                return Err("invalid Rust sysroot partition".into());
+            }
+            _ => {}
         }
         self.grants
             .iter()
@@ -162,9 +254,13 @@ pub fn clean_path(path: &str) -> bool {
 }
 
 pub fn digest(bytes: &[u8]) -> String {
+    digest_hex(&Sha256::digest(bytes))
+}
+
+pub fn digest_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
+    for byte in bytes {
         write!(&mut text, "{byte:02x}").expect("write to string");
     }
     text
@@ -204,5 +300,96 @@ impl Document {
             && !self.markdown.is_empty()
             && self.markdown.len() <= DOCUMENT_BYTES
             && !self.markdown.contains('\0')
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Origin {
+    Repository {
+        path: String,
+        line: Option<u64>,
+    },
+    External {
+        input_digest: String,
+        path: String,
+        line: Option<u64>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedDocument {
+    pub path: String,
+    pub item: String,
+    pub kind: String,
+    pub markdown: String,
+    // First origin identifies the authored article or original definition.
+    pub origins: Vec<Origin>,
+}
+
+impl GeneratedDocument {
+    pub fn primary(&self) -> Option<(&str, Option<u64>)> {
+        match self.origins.first()? {
+            Origin::Repository { path, line } => Some((path, *line)),
+            Origin::External { .. } => None,
+        }
+    }
+
+    pub fn valid(
+        &self,
+        approval: &Approval,
+        grants: &Grants,
+        exported: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let Some((primary, _)) = self.primary() else {
+            return false;
+        };
+        let namespace = match &approval.input {
+            Input::GithubDocs { .. } if primary.ends_with(".md") => "github-docs/",
+            Input::RustSysrootRustdoc { .. }
+                if primary.ends_with(".rs")
+                    && ["library/core/", "library/alloc/", "library/std/"]
+                        .iter()
+                        .any(|prefix| primary.starts_with(prefix)) =>
+            {
+                "rust-sysroot/"
+            }
+            _ => return false,
+        };
+        clean_path(&self.path)
+            && self.path.starts_with(namespace)
+            && self.path.ends_with(".md")
+            && !self.item.is_empty()
+            && self.item.len() <= 1024
+            && !self.item.chars().any(char::is_control)
+            && slug(&self.kind)
+            && !self.markdown.is_empty()
+            && self.markdown.len() <= DOCUMENT_BYTES
+            && !self.markdown.contains('\0')
+            && self.origins.len() <= 64
+            && self.origins[1..].windows(2).all(|pair| pair[0] < pair[1])
+            && !self.origins[1..].contains(&self.origins[0])
+            && self.origins.iter().all(|origin| {
+                let (path, line, approved) = match origin {
+                    Origin::Repository { path, line } => (path, line, exported.contains(path)),
+                    Origin::External {
+                        input_digest,
+                        path,
+                        line,
+                    } => (
+                        path,
+                        line,
+                        approval
+                            .external_origins
+                            .binary_search(input_digest)
+                            .is_ok(),
+                    ),
+                };
+                approved
+                    && clean_path(path)
+                    && line.is_none_or(|n| n > 0 && n <= i64::MAX as u64)
+                    && grants.allows(path, &self.path)
+            })
     }
 }

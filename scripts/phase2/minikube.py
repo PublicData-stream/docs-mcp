@@ -67,7 +67,7 @@ def container(name, image, uid, command, mounts, memory="256Mi", cpu="1", env=No
     return spec
 
 
-def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire=False):
+def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire=False, markdown_catalog=False):
     fixture = root / "fixture"
     if wire:
         from git_fixtures import prepare as prepare_history
@@ -133,6 +133,42 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
             [mount("migration-auth", "/run/secrets", True), mount("configuration", "/fixtures", True)],
             env=db_client),
     ]
+    if markdown_catalog:
+        source_id = "df22dd39-7f9c-4139-8f13-9c069f1669d1"
+        digest = "a" * 64
+        catalog = "git_catalog"
+        path = "rustdoc/historical/fn.open.md"
+        data = "Migrated Markdown fixture"
+        markdown_approval = json.dumps({"source_id": source_id, "policy_version": 1,
+            "input": {"kind": "docsrs_rustdoc", "package": "historical", "version": "1.0.0",
+                      "target": "x86_64-unknown-linux-gnu", "format": 61},
+            "notice": "Synthetic", "search": True, "reviewer": "Fixture", "license_evidence": "Fixture",
+            "grants": [{"source_path_glob": "src/lib.rs", "path_glob": path}]})
+        seed = f"""
+            DROP VIEW {catalog}.readable_markdown_documents, {catalog}.readable_markdown_snapshots;
+            DROP TABLE {catalog}.markdown_build_receipts, {catalog}.markdown_documents,
+                       {catalog}.markdown_snapshots, {catalog}.markdown_jobs, {catalog}.markdown_approvals;
+            DELETE FROM {catalog}.migrations WHERE version IN (9,10);
+            SET ROLE gh_docs_migrate;
+        """ + (ROOT / "migrations/0009_markdown.sql").read_text() + f"""
+            RESET ROLE;
+            INSERT INTO {catalog}.markdown_approvals (source_id,policy_version,policy)
+            VALUES ('{source_id}',1,'{markdown_approval}');
+            INSERT INTO {catalog}.markdown_snapshots (source_id,digest,artifact_digest,policy_version,byte_count)
+            VALUES ('{source_id}','{digest}','{digest}',1,128);
+            INSERT INTO {catalog}.markdown_documents (source_id,digest,path,source_path,item,kind,line,markdown)
+            VALUES ('{source_id}','{digest}','{path}','src/lib.rs','open','function',1,convert_to('{data}','UTF8'));
+        """
+        objects[-1]["data"]["markdown-seed.sql"] = seed
+        init.extend([
+            container("markdown-seed", postgres, 70, ["/bin/sh", "-ec",
+                'PGPASSWORD="$(cat /run/secrets/admin-password)" psql -X -v ON_ERROR_STOP=1 '
+                '-h 127.0.0.1 -U postgres -d gh_docs -f /fixtures/markdown-seed.sql'],
+                [mount("postgres-auth", "/run/secrets", True), mount("configuration", "/fixtures", True)]),
+            container("markdown-migrate", sync, 10004, ["docs-mcp-sync", "--migrate"],
+                [mount("migration-auth", "/run/secrets", True)], env=db_client),
+        ])
+
     commands = ["docs-mcp-phase2-fixture --confinement-probe", *[
         f"docs-mcp-phase2-fixture {repo} 127.0.0.1:8443 /run/secrets/upstream-ca.crt"
         for repo, _ in REPOS.values()
@@ -191,6 +227,16 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
                     f"printf '%s' {shlex.quote(json.dumps(request))} | docs-mcp-phase4-fixture | "
                     f"grep -F {shlex.quote(json.dumps('data') + ':' + json.dumps(expected))}")
         if wire:
+            if markdown_catalog:
+                selector = {"kind": "docsrs_rustdoc", "source_id": source_id, "snapshot_digest": digest}
+                document = {"source": selector, "path": {"encoding": "utf8", "value": path}}
+                serve_command.extend(tool_probes([
+                    ("markdown.sources", {}, source_id, False),
+                    ("markdown.find", {"sources": [selector]}, path, False),
+                    ("markdown.read", {"document": document}, data, False),
+                    ("markdown.search", {"sources": [selector], "pattern": data}, '"returned_count":1', False),
+                ]))
+                serve_command.append("echo 'Migrated schema 9 Markdown served from schema 10'")
             serve_env.update(MCP_BIND="127.0.0.1:8080", MCP_HOST="127.0.0.1:8080",
                              MCP_ORIGIN="http://127.0.0.1:8080", HEALTH_BIND="127.0.0.1:8081")
             serve_command[0:0] = [
@@ -220,12 +266,6 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
 
 
 def wire_commands(fmt, context, phrase, *, glob=False):
-    version = "2026-07-28"
-    metadata = {
-        "io.modelcontextprotocol/protocolVersion": version,
-        "io.modelcontextprotocol/clientCapabilities": {},
-    }
-    commands = []
     path = {"encoding": "utf8", "value": "docs/setup/install.md" if glob else "data/note"}
     needle = "markdown fixture needle" if glob else phrase
     probes = [
@@ -248,6 +288,19 @@ def wire_commands(fmt, context, phrase, *, glob=False):
             ("markdown.read", {"document": {"source": source, "path": excluded}},
              '"code":"object_unavailable"', True),
         ])
+    commands = tool_probes(probes)
+    scope = "glob approval" if glob else "legacy approval"
+    commands.append(f"echo 'Phase 5 {fmt} {scope} reads, search and history passed'")
+    return commands
+
+
+def tool_probes(probes):
+    version = "2026-07-28"
+    metadata = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    commands = []
     for name, args, expected, error in probes:
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": name, "arguments": args, "_meta": metadata}})
@@ -259,8 +312,6 @@ def wire_commands(fmt, context, phrase, *, glob=False):
         command.append("http://127.0.0.1:8080/mcp")
         commands.append(f"""result=$({shlex.join(command)}); printf '%s' "$result" | grep -qF {shlex.quote(expected)}""")
         commands.append(f"""printf '%s' "$result" | grep -qF '"isError":{str(error).lower()}'""")
-    scope = "glob approval" if glob else "legacy approval"
-    commands.append(f"echo 'Phase 5 {fmt} {scope} reads, search and history passed'")
     return commands
 
 
@@ -302,7 +353,8 @@ def smoke(args, serve=None, *, explore=False, wire=False, control=None, extra_lo
             manifest.write_text(json.dumps(control(root, args)))
         else:
             manifest.write_text(json.dumps(resources(
-                root, args.sync_image, args.upstream_image, postgres, serve, explore=explore, wire=wire)))
+                root, args.sync_image, args.upstream_image, postgres, serve, explore=explore, wire=wire,
+                markdown_catalog=getattr(args, "markdown_catalog", False))))
         started = True
         execute([*minikube, "start", "--driver=docker", "--container-runtime=containerd", "--nodes=1",
                  "--cpus=4", "--memory=6144", "--listen-address=127.0.0.1", "--install-addons=false",

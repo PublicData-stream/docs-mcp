@@ -42,7 +42,7 @@ SELECT coalesce(jsonb_agg(jsonb_build_array(repository_id, scope, generation_id,
     generation_id), '[]') FROM git_catalog.lock_keys
 """
 SQL = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "gh_docs"]
-SUPPORTED_SCHEMAS = (7, 8, 9)
+SUPPORTED_SCHEMAS = (7, 8, 9, 10)
 
 
 MARKDOWN_CATALOG = """
@@ -62,12 +62,29 @@ SELECT jsonb_build_object(
 """
 
 
+BUILDER_CATALOG = """
+SELECT jsonb_build_object(
+    'provenance_sha256', encode(sha256(convert_to(coalesce((
+        SELECT string_agg(jsonb_build_array(source_id, digest, path, source_kind, origins)::text,
+                          chr(10) ORDER BY source_id, digest, path)
+        FROM git_catalog.markdown_documents WHERE origins IS NOT NULL
+    ), ''), 'UTF8')), 'hex'),
+    'receipts_sha256', encode(sha256(convert_to(coalesce((
+        SELECT string_agg(to_jsonb(r)::text, chr(10) ORDER BY job_id, attempt)
+        FROM git_catalog.markdown_build_receipts r
+    ), ''), 'UTF8')), 'hex')
+)
+"""
+
+
 def read_catalog(connection):
     catalog = json.loads(query(connection, CATALOG))
     if catalog["schema"] >= 9:
         markdown = json.loads(query(connection, MARKDOWN_CATALOG))
         catalog["unsettled"] = catalog["unsettled"] or markdown["unsettled"]
         catalog["markdown_snapshots"] = markdown["snapshots"]
+    if catalog["schema"] >= 10:
+        catalog["builders"] = json.loads(query(connection, BUILDER_CATALOG))
     return catalog
 
 def sha256(path):

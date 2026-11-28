@@ -48,7 +48,7 @@ pub async fn documents(
     Ok(client
         .query(
             &format!(
-                "SELECT path, source_path, item, kind, line, CASE WHEN $5 THEN markdown END AS body
+                "SELECT path, source_path, item, kind, line, origins, CASE WHEN $5 THEN markdown END AS body
             FROM {DOCUMENTS} WHERE source_id = $1 AND digest = $2 ORDER BY path OFFSET $3 LIMIT $4"
             ),
             &[&source, &digest, &offset, &limit, &bodies],
@@ -65,7 +65,7 @@ pub async fn document(
     Ok(client
         .query_opt(
             &format!(
-                "SELECT path, source_path, item, kind, line, markdown AS body FROM {DOCUMENTS}
+                "SELECT path, source_path, item, kind, line, origins, markdown AS body FROM {DOCUMENTS}
             WHERE source_id = $1 AND digest = $2 AND path = $3"
             ),
             &[&source, &digest, &path],

@@ -1,11 +1,21 @@
 //! Export and validate a single approved Git workspace under reader fences.
 
-use std::{collections::BTreeSet, time::Duration};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{File, OpenOptions},
+    io::{Read, Seek},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::Duration,
+};
 
 use docs_mcp_core::{
     Result,
+    builder::BUNDLE_BYTES,
     git::{ObjectType, Oid},
-    markdown::{Input, clean_path, digest},
+    markdown::{DOCUMENTS, GeneratedDocument, Input, clean_path, digest, digest_hex},
 };
 use docs_mcp_git::reader::{Batch, TreeMode};
 use docs_mcp_storage::publication::read_generation;
@@ -19,10 +29,9 @@ use super::{
 
 const EXPORT_BYTES: usize = 96 * 1024 * 1024;
 const EXPORT_FILES: usize = 16_384;
-pub const BUNDLE_BYTES: usize = 256 * 1024 * 1024;
 
 struct Workspace {
-    archive: tar::Builder<Vec<u8>>,
+    archive: Option<tar::Builder<File>>,
     lock: Vec<u8>,
     package_path: String,
     origins: BTreeSet<String>,
@@ -30,7 +39,9 @@ struct Workspace {
 
 pub struct Bundle {
     pub package_path: String,
-    pub archive: Vec<u8>,
+    pub archive: File,
+    pub bytes: usize,
+    pub sha256: String,
 }
 
 pub async fn bundle(
@@ -39,24 +50,94 @@ pub async fn bundle(
     fixture: Option<&crate::upstream::Fixture>,
 ) -> Result<Bundle> {
     let mut workspace = export(client, job, true).await?;
-    tokio::time::timeout(
-        Duration::from_secs(540),
-        registry::prefetch(&mut workspace.archive, &workspace.lock, fixture),
-    )
-    .await??;
-    let archive = workspace.archive.into_inner()?;
-    if archive.len() > BUNDLE_BYTES {
-        return Err("Rustdoc build input exceeds byte budget".into());
+    let mut archive = workspace.archive.take().ok_or("missing input archive")?;
+    if matches!(job.approval.input, Input::GitRustdoc { .. }) {
+        tokio::time::timeout(
+            Duration::from_secs(540),
+            registry::prefetch(&mut archive, &workspace.lock, fixture),
+        )
+        .await??;
     }
+    let mut archive = archive.into_inner()?;
+    let bytes = usize::try_from(archive.metadata()?.len())?;
+    if !(1..=BUNDLE_BYTES).contains(&bytes) {
+        return Err("build input exceeds byte budget".into());
+    }
+    archive.rewind()?;
+    let sha256 = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut hash = Sha256::new();
+        let mut block = [0; 64 * 1024];
+        loop {
+            let count = archive.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&block[..count]);
+        }
+        archive.rewind()?;
+        Ok((archive, digest_hex(&hash.finalize())))
+    })
+    .await??;
     Ok(Bundle {
         package_path: workspace.package_path,
-        archive,
+        archive: sha256.0,
+        bytes,
+        sha256: sha256.1,
     })
 }
 
-pub async fn complete(client: &mut Client, job: &Job, raw: Vec<u8>) -> Result<bool> {
+pub fn spool() -> Result<File> {
+    let root = std::env::var_os("DOCS_MCP_BUILDER_SPOOL");
+    let root = root
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or_else(|| Path::new("/git-sync-private"));
+    let path = root.join(format!(".builder-{}", uuid::Uuid::now_v7()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
+
+pub async fn complete(
+    client: &mut Client,
+    job: &Job,
+    raw: Vec<u8>,
+    receipt: &Value,
+) -> Result<bool> {
     let workspace = export(client, job, false).await?;
-    let target = job.approval.input.package_target().1.to_owned();
+    if !matches!(job.approval.input, Input::GitRustdoc { .. }) {
+        let documents: Vec<GeneratedDocument> = serde_json::from_slice(&raw)?;
+        let grants = job.approval.validate()?;
+        if documents.is_empty()
+            || documents.len() > DOCUMENTS
+            || documents
+                .iter()
+                .any(|doc| !doc.valid(&job.approval, &grants, &workspace.origins))
+        {
+            return Err("missing or unapproved generated Markdown provenance".into());
+        }
+        return jobs::finish(
+            client,
+            job,
+            Outcome::Generated {
+                artifact: &digest(&raw),
+                docs: &documents,
+                receipt,
+            },
+        )
+        .await;
+    }
+    let (_, target) = job
+        .approval
+        .input
+        .package_target()
+        .ok_or("missing Cargo coordinates")?;
+    let target = target.to_owned();
     let grants = job.approval.validate()?;
     let Input::GitRustdoc {
         workspace: root, ..
@@ -84,25 +165,30 @@ pub async fn complete(client: &mut Client, job: &Job, raw: Vec<u8>) -> Result<bo
             artifact: &artifact,
             docs: &docs,
             etag: None,
+            receipt: Some(receipt),
         },
     )
     .await
 }
 
 async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<Workspace> {
-    let Input::GitRustdoc {
-        workspace,
-        package,
-        reference,
-        ..
-    } = &job.approval.input
-    else {
-        return Err("expected Git Rustdoc approval".into());
+    let (_, reference, _) = job
+        .approval
+        .input
+        .git_coordinates()
+        .ok_or("expected Git approval")?;
+    let (root, package) = match &job.approval.input {
+        Input::GitRustdoc {
+            workspace, package, ..
+        } => (workspace.clone(), Some(package.clone())),
+        _ => (None, None),
     };
     let git = job.git.as_ref().ok_or("missing Git generation binding")?;
     let reference = reference.as_bytes().to_vec();
-    let root = workspace.clone();
-    let package = package.clone();
+    let archive = include_bytes
+        .then(spool)
+        .transpose()?
+        .map(tar::Builder::new);
     let commit = git.commit;
     read_generation(
         client,
@@ -130,7 +216,7 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                             .oid;
                     }
                 }
-                let mut archive = tar::Builder::new(Vec::new());
+                let mut archive = archive;
                 let mut manifests = Vec::new();
                 let mut origins = BTreeSet::new();
                 let mut files = 0;
@@ -142,7 +228,10 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                         let name = std::str::from_utf8(&entry.name)
                             .map_err(|_| "non-UTF-8 build input path")?;
                         let relative = join(&path, name);
-                        if !clean_path(&relative) || depth >= 64 || unsafe_config(&relative) {
+                        if !clean_path(&relative)
+                            || depth >= 64
+                            || (package.is_some() && unsafe_config(&relative))
+                        {
                             return Err(
                                 "unsupported build input path or Cargo configuration".into()
                             );
@@ -154,10 +243,10 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                                 if files > EXPORT_FILES {
                                     return Err("workspace exceeds file budget".into());
                                 }
-                                if relative.ends_with(".rs") {
+                                if package.is_none() || relative.ends_with(".rs") {
                                     origins.insert(relative.clone());
                                 }
-                                let manifest = name == "Cargo.toml";
+                                let manifest = package.is_some() && name == "Cargo.toml";
                                 if !include_bytes && !manifest {
                                     continue;
                                 }
@@ -171,16 +260,16 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                                         .get("package")
                                         .and_then(|p| p.get("name"))
                                         .and_then(toml::Value::as_str)
-                                        == Some(package.as_str())
+                                        == package.as_deref()
                                     {
                                         manifests.push(path.clone());
                                     }
                                 } else if relative == "Cargo.lock" {
                                     lock = Some(bytes.clone());
                                 }
-                                if include_bytes {
+                                if let Some(archive) = archive.as_mut() {
                                     registry::append(
-                                        &mut archive,
+                                        archive,
                                         &format!("workspace/{relative}"),
                                         &bytes,
                                         entry.mode == TreeMode::Executable,
@@ -195,12 +284,16 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                         }
                     }
                 }
-                let [package_path] = manifests.as_slice() else {
-                    return Err(
-                        "approved workspace must contain exactly one selected package".into(),
-                    );
+                let package_path = match (package.is_some(), manifests.as_slice()) {
+                    (false, _) => String::new(),
+                    (true, [path]) => path.clone(),
+                    _ => {
+                        return Err(
+                            "approved workspace must contain exactly one selected package".into(),
+                        );
+                    }
                 };
-                let lock = if include_bytes {
+                let lock = if include_bytes && package.is_some() {
                     lock.ok_or("approved workspace requires a committed Cargo.lock")?
                 } else {
                     Vec::new()
@@ -208,7 +301,7 @@ async fn export(client: &mut Client, job: &Job, include_bytes: bool) -> Result<W
                 Ok(Workspace {
                     archive,
                     lock,
-                    package_path: package_path.clone(),
+                    package_path,
                     origins,
                 })
             })

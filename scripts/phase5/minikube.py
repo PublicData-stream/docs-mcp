@@ -14,6 +14,7 @@ if __name__ == "__main__":
     parser.add_argument("--sync-image", required=True)
     parser.add_argument("--upstream-image", required=True)
     parser.add_argument("--postgres-image", required=True)
+    parser.add_argument("--markdown-catalog", action="store_true")
     parser.add_argument("--bootstrap-cache", type=Path)
     args = parser.parse_args()
     smoke(args, serve=args.serve_image, wire=True)

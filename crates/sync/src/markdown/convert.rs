@@ -385,7 +385,7 @@ mod tests {
         let project = |input: &Value| {
             project(
                 &serde_json::to_vec(input).unwrap(),
-                approval.input.package_target().1,
+                approval.input.package_target().unwrap().1,
                 &grants,
                 |span| Some(span.to_owned()),
             )

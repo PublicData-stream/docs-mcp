@@ -26,11 +26,12 @@ pub async fn run(owner: Arc<Client>) -> Result<()> {
 }
 
 async fn schedule(owner: &Client) -> Result<()> {
+    let fixtures = crate::control::fixture()?.is_some();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut prune = tokio::time::interval(Duration::from_secs(300));
     loop {
         tokio::select! {
-            _ = tick.tick() => jobs::schedule(owner).await?,
+            _ = tick.tick() => jobs::schedule(owner, fixtures).await?,
             _ = prune.tick() => jobs::prune(owner).await?,
         }
     }
@@ -41,7 +42,7 @@ async fn hosted_worker() -> Result<()> {
     let (mut client, mut driver) = connect("gh_docs_sync").await?;
     let run = async {
         loop {
-            if let Some(job) = jobs::claim(&client, false).await? {
+            if let Some(job) = jobs::claim(&client, "docsrs_rustdoc", None).await? {
                 if let Err(_error) = hosted::process(&mut client, &job, fixture.as_ref()).await {
                     #[cfg(feature = "phase6-fixtures")]
                     eprintln!("synthetic hosted Rustdoc publication failed: {_error:?}");

@@ -1121,6 +1121,9 @@ tables, image tags, SDK fixture, and temporary test directories were removed.
 
 ## Rustdoc Markdown sources
 
+The VM-era observations in this section are historical. See the current
+[Docker-only documentation builder foundation](#docker-only-documentation-builder-foundation).
+
 On 2026-11-27, the Markdown source work based on `76a53cbd6ade` passed
 the offline Rust 1.100.0 gate. The conversion and registry tests covered
 public docstrings, paired glob grants, denied and out-of-scope spans, JSON
@@ -1330,3 +1333,61 @@ Scoped Compose resources, firewall tables, registries, builders, test image
 references, the Minikube profile, and the disposable checkout and SDK fixture
 were removed. The local build receipt, restore records, and audit reports
 were retained under `/tmp`.
+
+## Docker-only documentation builder foundation
+
+The work-package Phase 1 implementation was tested on Linux amd64 with
+rootful Docker 29.10.1, cgroup v2 with the systemd driver, AppArmor,
+and an ext4-backed scratch slot. It is based on checkout `82615d2`.
+The tested builder OCI manifest was
+`sha256:921f5e6b94cd51cc6e602d26fa0dfbc964a1c06bd36c08e29a55c4dd9ecadf05`.
+It used the pinned `nightly-2026-11-25` and a checksum-bound synthetic
+registry dependency.
+
+- **Passed** the effective non-root identity, offline network and mount
+  checks, disk exhaustion at the 16 GiB quota, UID escalation denial,
+  and independent watchdog termination. A killed supervisor left a running
+  job that startup reconciliation stopped and reclaimed. The workload
+  packaged and vendored the approved synthetic dependency and produced
+  Rustdoc JSON format 61.
+- **Passed** the populated schema 9 to 10 cutover, preservation of schema
+  9 Markdown reads, fencing of the seeded old executable lease, and
+  authenticated Compose publication with the actual Cargo artifact and
+  the two mock generated builders. The probe rejected an unlisted
+  certificate, an incompatible runner, an oversized result, stale and
+  duplicate completions, cross-kind selectors and unapproved contributors.
+  Hosted refresh, revocation, paired path filters, search, and byte-range
+  readback also passed. The independent schema 10 restore preserved
+  generated documents, provenance and receipts. A verified schema 9
+  backup restored into fresh volumes and the matching `82615d2` binaries
+  served the retained legacy Markdown with executable builds paused.
+- **Passed** the locked offline Rust gate, Python builder tests, workflow
+  lint, tracked Markdown links and diff checks. Local Compose Phases
+  0–6 passed with the pinned SDK where applicable. The Phase 1 catalog
+  and Phase 4 read probes passed on replay after updating the migration
+  history expectation and generated fixture schema. Phase 2 initially
+  reported `approval_unavailable` where its concurrent cancellation
+  assertion expected `cancelled`. The isolated full replay passed,
+  including the alternate HTTPS host.
+- **Passed** the Restricted Phase 5 Minikube smoke with Minikube 1.39.0,
+  Kubernetes 1.37.0 and rootless Docker with containerd. The probe loaded
+  legacy Markdown into schema 9 as the original migrator, upgraded to
+  schema 10, and verified all four Markdown tools. An initial fixture used
+  the wrong table owner. Replaying with historical ownership corrected
+  the setup and both disposable profiles were deleted.
+
+The rootful run used `scripts/rustdoc/integration.py` with the pinned
+workload image and a separate baseline image tag. The Restricted smoke used
+`scripts/phase5/minikube.py --markdown-catalog`. The scoped Compose
+projects, image references, quota slot, SDK fixture and historical checkout
+were removed. Qualification logs were retained under `/tmp`.
+
+The implementation retains the shared-host kernel and treats the Docker
+socket as host-root authority. This evidence covers local synthetic inputs
+and the default non-remapped rootful builder profile. A shared Docker daemon
+restart and the optional rootless and remapped builder profiles were not
+exercised. Enabling the
+production GitHub Docs or sysroot builders requires their real adapters,
+approved exact source revisions, dependency and provenance manifests,
+coverage checks and measured resource profiles. See the
+[builder decision](decisions/0006-documentation-builders.md).

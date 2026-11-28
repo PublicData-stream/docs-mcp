@@ -31,7 +31,10 @@ const ROWS_PER_SCAN: i64 = 128;
 impl MarkdownSource {
     fn context(&self) -> Option<&Context> {
         match self {
-            Self::GitMarkdown { context } | Self::GitRustdoc { context, .. } => Some(context),
+            Self::GitMarkdown { context }
+            | Self::GitRustdoc { context, .. }
+            | Self::GithubDocs { context, .. }
+            | Self::RustSysrootRustdoc { context, .. } => Some(context),
             Self::DocsrsRustdoc { .. } => None,
         }
     }
@@ -40,6 +43,16 @@ impl MarkdownSource {
         let (source, digest) = match self {
             Self::GitMarkdown { .. } => return Err(Error::Internal),
             Self::GitRustdoc {
+                source_id,
+                snapshot_digest,
+                ..
+            }
+            | Self::GithubDocs {
+                source_id,
+                snapshot_digest,
+                ..
+            }
+            | Self::RustSysrootRustdoc {
                 source_id,
                 snapshot_digest,
                 ..
@@ -55,18 +68,38 @@ impl MarkdownSource {
         Ok((repository(source)?.uuid(), digest))
     }
 
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::GitMarkdown { .. } => "git_markdown",
+            Self::GitRustdoc { .. } => "git_rustdoc",
+            Self::DocsrsRustdoc { .. } => "docsrs_rustdoc",
+            Self::GithubDocs { .. } => "github_docs",
+            Self::RustSysrootRustdoc { .. } => "rust_sysroot_rustdoc",
+        }
+    }
+
     fn sort_key(&self) -> (&str, &str, &str) {
         match self {
-            Self::GitMarkdown { context } => (&context.repository_id, "git_markdown", ""),
+            Self::GitMarkdown { context } => (&context.repository_id, self.kind(), ""),
             Self::GitRustdoc {
                 source_id,
                 snapshot_digest,
                 ..
-            } => (source_id, "git_rustdoc", snapshot_digest),
-            Self::DocsrsRustdoc {
+            }
+            | Self::DocsrsRustdoc {
                 source_id,
                 snapshot_digest,
-            } => (source_id, "docsrs_rustdoc", snapshot_digest),
+            }
+            | Self::GithubDocs {
+                source_id,
+                snapshot_digest,
+                ..
+            }
+            | Self::RustSysrootRustdoc {
+                source_id,
+                snapshot_digest,
+                ..
+            } => (source_id, self.kind(), snapshot_digest),
         }
     }
 }
@@ -188,17 +221,30 @@ impl Explorer {
             let digest: Option<String> = row.get("digest");
             let repository: Option<uuid::Uuid> = row.get("repository_id");
             let entry = if let Some(digest) = digest {
-                let source = if let Some(context) = row_context(&row) {
-                    MarkdownSource::GitRustdoc {
-                        source_id: id.to_string(),
+                let source_id = id.to_string();
+                let source = match (input["kind"].as_str(), row_context(&row)) {
+                    (Some("git_rustdoc"), Some(context)) => MarkdownSource::GitRustdoc {
+                        source_id,
                         snapshot_digest: digest,
                         context,
-                    }
-                } else {
-                    MarkdownSource::DocsrsRustdoc {
-                        source_id: id.to_string(),
+                    },
+                    (Some("github_docs"), Some(context)) => MarkdownSource::GithubDocs {
+                        source_id,
                         snapshot_digest: digest,
+                        context,
+                    },
+                    (Some("rust_sysroot_rustdoc"), Some(context)) => {
+                        MarkdownSource::RustSysrootRustdoc {
+                            source_id,
+                            snapshot_digest: digest,
+                            context,
+                        }
                     }
+                    (Some("docsrs_rustdoc"), None) => MarkdownSource::DocsrsRustdoc {
+                        source_id,
+                        snapshot_digest: digest,
+                    },
+                    _ => return Err(Error::Internal),
                 };
                 json!({"source":source, "input":input, "notice":notice})
             } else {
@@ -489,7 +535,7 @@ impl Explorer {
                         if !filters.matches(source_path.as_bytes(), path.as_bytes()) {
                             continue;
                         }
-                        let doc = rustdoc_document(&source, &row, &notice)?;
+                        let doc = stored_document(&source, &row, &notice)?;
                         if !scan.doc(ordinal, byte, doc, row.get("body"), worker.as_mut())? {
                             break;
                         }
@@ -598,7 +644,7 @@ impl Explorer {
             .await
             .map_err(Error::from_storage)?
             .ok_or(Error::ObjectUnavailable)?;
-        let base = rustdoc_document(source, &row, row_notice(&snapshot))?;
+        let base = stored_document(source, &row, row_notice(&snapshot))?;
         let result = blob::page(
             base,
             row.get("body"),
@@ -637,7 +683,10 @@ async fn approved_snapshot(
         .await
         .map_err(Error::from_storage)?
         .ok_or(Error::ObjectUnavailable)?;
-    if row_context(&row).as_ref() != source.context() {
+    let input: Value = row.get("input");
+    if input["kind"].as_str() != Some(source.kind())
+        || row_context(&row).as_ref() != source.context()
+    {
         return Err(Error::ObjectUnavailable);
     }
     if search && !row.get::<_, bool>("search") {
@@ -659,14 +708,16 @@ fn git_document(
     )
 }
 
-fn rustdoc_document(source: &MarkdownSource, row: &Row, notice: &str) -> Result<Value, Error> {
+fn stored_document(source: &MarkdownSource, row: &Row, notice: &str) -> Result<Value, Error> {
     let path =
         BytePath::encode(row.get::<_, &str>("path").as_bytes()).map_err(|_| Error::Internal)?;
     let origin = BytePath::encode(row.get::<_, &str>("source_path").as_bytes())
         .map_err(|_| Error::Internal)?;
-    Ok(
-        json!({"document":MarkdownDocument { source:source.clone(), path },
+    let mut document = json!({"document":MarkdownDocument { source:source.clone(), path },
         "source_path":origin, "notice":notice, "item":row.get::<_, &str>("item"),
-        "kind":row.get::<_, &str>("kind"), "source_line":row.get::<_, i64>("line")}),
-    )
+        "kind":row.get::<_, &str>("kind"), "source_line":row.get::<_, Option<i64>>("line")});
+    if let Some(origins) = row.get::<_, Option<Value>>("origins") {
+        document["origins"] = origins;
+    }
+    Ok(document)
 }

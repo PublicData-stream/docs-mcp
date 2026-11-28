@@ -775,6 +775,56 @@
             "source_id",
             "snapshot_digest"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/Context"
+            },
+            "kind": {
+              "type": "string",
+              "const": "github_docs"
+            },
+            "snapshot_digest": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "snapshot_digest",
+            "context"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/Context"
+            },
+            "kind": {
+              "type": "string",
+              "const": "rust_sysroot_rustdoc"
+            },
+            "snapshot_digest": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source_id",
+            "snapshot_digest",
+            "context"
+          ]
         }
       ]
     },

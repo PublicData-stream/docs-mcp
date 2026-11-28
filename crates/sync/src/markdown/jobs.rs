@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 use docs_mcp_core::{
     Result,
     git::{ObjectFormat, Oid, RepositoryId},
-    markdown::{Approval, DOCUMENTS, Document, Input, SNAPSHOT_BYTES, digest},
+    markdown::{Approval, DOCUMENTS, Document, GeneratedDocument, SNAPSHOT_BYTES, digest},
 };
 use docs_mcp_git::store::{LockMode, LockScope};
 use docs_mcp_storage::publication::filesystem_fence;
@@ -23,6 +23,9 @@ pub struct Job {
     pub approval: Approval,
     pub git: Option<GitSnapshot>,
     pub etag: Option<String>,
+    pub build_key: Option<String>,
+    pub build_identity: Option<Value>,
+    pub lease_seconds: i32,
 }
 
 pub struct GitSnapshot {
@@ -43,16 +46,18 @@ pub async fn register(client: &Client, path: &Path) -> Result<()> {
     }
     let approval: Approval = serde_json::from_slice(&bytes)?;
     approval.validate()?;
-    let (repository, reference) = match &approval.input {
-        Input::GitRustdoc {
-            repository_id,
-            reference,
-            ..
-        } => (
-            Some(repository_id.parse::<RepositoryId>()?.uuid()),
+    if matches!(
+        approval.input.kind(),
+        "github_docs" | "rust_sysroot_rustdoc"
+    ) {
+        return Err("Markdown builder registration is disabled".into());
+    }
+    let (repository, reference) = match approval.input.git_coordinates() {
+        Some((repository, reference, _)) => (
+            Some(repository.parse::<RepositoryId>()?.uuid()),
             Some(reference.as_bytes()),
         ),
-        Input::DocsrsRustdoc { .. } => (None, None),
+        None => (None, None),
     };
     let source = approval.source_id.parse::<RepositoryId>()?.uuid();
     let policy = serde_json::to_value(&approval)?;
@@ -135,10 +140,12 @@ const GIT_TIPS: &str = "
         JOIN git_catalog.generation_refs f ON (f.repository_id, f.generation_id) = (g.repository_id, g.generation_id)
         WHERE NOT a.revoked AND g.is_active AND f.ref_name = a.ref_name
           AND f.peeled_commit IS NOT NULL
+          AND (a.policy #>> '{input,commit_oid}' IS NULL OR
+               a.policy #>> '{input,commit_oid}' = encode(f.peeled_commit, 'hex'))
     )";
 
 /// Tick under the existing scheduler owner's connection.
-pub async fn schedule(client: &Client) -> Result<()> {
+pub async fn schedule(client: &Client, fixtures: bool) -> Result<()> {
     client.execute(&format!(
         "WITH {GIT_TIPS}
          UPDATE git_catalog.markdown_jobs j SET state = 'cancelled', reason = 'superseded', lease_until = NULL
@@ -161,6 +168,7 @@ pub async fn schedule(client: &Client) -> Result<()> {
             tip.peeled_commit, tip.policy_version AS git_policy
          FROM git_catalog.markdown_approvals a LEFT JOIN tips tip USING (source_id)
          WHERE NOT a.revoked AND a.next_due <= clock_timestamp()
+            AND (a.policy #>> '{{input,kind}}' IN ('git_rustdoc','docsrs_rustdoc') OR $1)
             AND (a.repository_id IS NULL OR tip.generation_id IS NOT NULL)
             AND NOT EXISTS (SELECT FROM git_catalog.markdown_jobs j WHERE j.source_id = a.source_id
             AND (j.state IN ('queued','running') OR
@@ -171,7 +179,7 @@ pub async fn schedule(client: &Client) -> Result<()> {
                   AND j.due > clock_timestamp() - interval '1 day')))
          ORDER BY a.next_due, a.source_id LIMIT 32"
             ),
-            &[],
+            &[&fixtures],
         )
         .await?;
     for row in rows {
@@ -192,7 +200,7 @@ pub async fn schedule(client: &Client) -> Result<()> {
     Ok(())
 }
 
-pub async fn claim(client: &Client, git: bool) -> Result<Option<Job>> {
+pub async fn claim(client: &Client, kind: &str, runner: Option<&str>) -> Result<Option<Job>> {
     let row = client
         .query_opt(
             &format!(
@@ -201,45 +209,80 @@ pub async fn claim(client: &Client, git: bool) -> Result<Option<Job>> {
              JOIN git_catalog.markdown_approvals a USING (source_id, policy_version)
              LEFT JOIN tips tip USING (source_id)
              WHERE j.state = 'queued' AND j.due <= clock_timestamp() AND NOT a.revoked
-                AND (j.repository_id IS NOT NULL) = $1
+                AND a.policy #>> '{{input,kind}}' = $1
+                AND ($3::text IS NULL OR NOT EXISTS (
+                    SELECT FROM git_catalog.markdown_jobs active
+                    WHERE active.runner_fingerprint IS NOT NULL AND active.state = 'running'
+                      AND active.lease_until > clock_timestamp()
+                ))
                 AND (j.generation_id, j.commit_oid, j.git_policy_version)
                      IS NOT DISTINCT FROM (tip.generation_id, tip.peeled_commit, tip.policy_version)
              ORDER BY j.due, j.job_id FOR UPDATE OF j SKIP LOCKED LIMIT 1
          ), claimed AS (
              UPDATE git_catalog.markdown_jobs j SET state = 'running', attempts = attempts + 1,
-                 lease_until = clock_timestamp() + make_interval(secs => $2::integer)
+                 lease_until = clock_timestamp() + make_interval(secs => $2::integer),
+                 runner_fingerprint = $3, build_key = NULL, build_identity = NULL
              FROM picked WHERE j.job_id = picked.job_id RETURNING j.*
          )
          SELECT j.*, a.policy, tip.object_format,
+            GREATEST(floor(extract(epoch FROM (j.lease_until - clock_timestamp())))::integer, 0) AS lease_seconds,
             (SELECT m.etag FROM git_catalog.markdown_snapshots m
               WHERE m.source_id = j.source_id AND m.policy_version = j.policy_version
                 AND m.retired_at IS NULL AND m.repository_id IS NULL) AS etag
          FROM claimed j JOIN git_catalog.markdown_approvals a USING (source_id, policy_version)
          LEFT JOIN tips tip USING (source_id)"
             ),
-            &[&git, &LEASE_SECONDS],
+            &[&kind, &LEASE_SECONDS, &runner],
         )
         .await?;
     row.map(read_job).transpose()
 }
 
-pub async fn active_job(client: &Client, id: Uuid, attempt: i32) -> Result<Option<Job>> {
+pub async fn active_job(
+    client: &Client,
+    id: Uuid,
+    attempt: i32,
+    runner: &str,
+) -> Result<Option<Job>> {
     let row = client
         .query_opt(
             &format!(
                 "WITH {GIT_TIPS}
-         SELECT j.*, a.policy, tip.object_format, NULL::text AS etag
+         SELECT j.*, a.policy, tip.object_format,
+            GREATEST(floor(extract(epoch FROM (j.lease_until - clock_timestamp())))::integer, 0) AS lease_seconds, NULL::text AS etag
          FROM git_catalog.markdown_jobs j
          JOIN git_catalog.markdown_approvals a USING (source_id, policy_version)
          JOIN tips tip ON tip.source_id = j.source_id AND tip.generation_id = j.generation_id
              AND tip.peeled_commit = j.commit_oid AND tip.policy_version = j.git_policy_version
-         WHERE j.job_id = $1 AND j.attempts = $2 AND NOT a.revoked AND j.state = 'running'
+         WHERE j.job_id = $1 AND j.attempts = $2 AND j.runner_fingerprint = $3 AND NOT a.revoked AND j.state = 'running'
            AND j.lease_until > clock_timestamp()"
             ),
-            &[&id, &attempt],
+            &[&id, &attempt, &runner],
         )
         .await?;
     row.map(read_job).transpose()
+}
+
+pub async fn bind_build(
+    client: &Client,
+    job: &Job,
+    runner: &str,
+    key: &str,
+    identity: &Value,
+) -> Result<Option<Job>> {
+    if client
+        .execute(
+            "UPDATE git_catalog.markdown_jobs SET build_key = $4, build_identity = $5
+         WHERE job_id = $1 AND attempts = $2 AND runner_fingerprint = $3
+           AND state = 'running' AND lease_until > clock_timestamp() AND build_key IS NULL",
+            &[&job.id, &job.attempt, &runner, &key, identity],
+        )
+        .await?
+        != 1
+    {
+        return Ok(None);
+    }
+    active_job(client, job.id, job.attempt, runner).await
 }
 
 fn read_job(row: Row) -> Result<Job> {
@@ -262,6 +305,9 @@ fn read_job(row: Row) -> Result<Job> {
         approval,
         git,
         etag: row.get("etag"),
+        build_key: row.get("build_key"),
+        build_identity: row.get("build_identity"),
+        lease_seconds: row.get("lease_seconds"),
     })
 }
 
@@ -313,8 +359,35 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
             artifact,
             docs,
             etag,
+            receipt,
         } => {
-            publish(&tx, job, source, artifact, docs, etag).await?;
+            publish(
+                &tx,
+                job,
+                source,
+                artifact,
+                Projected::Legacy(docs),
+                etag,
+                receipt,
+            )
+            .await?;
+            ("succeeded", None, 0)
+        }
+        Outcome::Generated {
+            artifact,
+            docs,
+            receipt,
+        } => {
+            publish(
+                &tx,
+                job,
+                source,
+                artifact,
+                Projected::Generated(docs),
+                None,
+                Some(receipt),
+            )
+            .await?;
             ("succeeded", None, 0)
         }
         Outcome::Unchanged => ("succeeded", None, 0),
@@ -354,6 +427,12 @@ pub enum Outcome<'a> {
         artifact: &'a str,
         docs: &'a [Document],
         etag: Option<&'a str>,
+        receipt: Option<&'a Value>,
+    },
+    Generated {
+        artifact: &'a str,
+        docs: &'a [GeneratedDocument],
+        receipt: &'a Value,
     },
     Unchanged,
     Failure {
@@ -362,30 +441,31 @@ pub enum Outcome<'a> {
     },
 }
 
+enum Projected<'a> {
+    Legacy(&'a [Document]),
+    Generated(&'a [GeneratedDocument]),
+}
+
+struct Projection<'a> {
+    path: &'a str,
+    source_path: &'a str,
+    item: &'a str,
+    kind: &'a str,
+    line: Option<i64>,
+    markdown: &'a str,
+    origins: Option<Value>,
+}
+
 async fn publish(
     tx: &Transaction<'_>,
     job: &Job,
     source: Uuid,
     artifact: &str,
-    docs: &[Document],
+    docs: Projected<'_>,
     etag: Option<&str>,
+    receipt: Option<&Value>,
 ) -> Result<()> {
     let grants = job.approval.validate()?;
-    let byte_count: usize = docs
-        .iter()
-        .map(|d| {
-            d.markdown.len() + d.path.len() + d.source_path.len() + d.item.len() + d.kind.len() + 32
-        })
-        .sum();
-    if byte_count > SNAPSHOT_BYTES
-        || docs.len() > DOCUMENTS
-        || docs.iter().any(|document| {
-            !document.valid() || !grants.allows(&document.source_path, &document.path)
-        })
-        || docs.windows(2).any(|docs| docs[0].path >= docs[1].path)
-    {
-        return Err("invalid approved Markdown projection".into());
-    }
     let (repo, generation, commit, git_policy) = if let Some(git) = &job.git {
         (
             Some(git.repository.uuid()),
@@ -396,25 +476,100 @@ async fn publish(
     } else {
         (None, None, None, None)
     };
-    let snapshot = digest(&serde_json::to_vec(&json!([
-        source,
-        job.approval.policy_version,
-        generation,
-        commit,
-        git_policy,
-        docs,
-    ]))?);
+    let source_kind = job.approval.input.kind();
+    let (snapshot, docs) = match docs {
+        Projected::Legacy(docs) => {
+            if docs
+                .iter()
+                .any(|doc| !doc.valid() || !grants.allows(&doc.source_path, &doc.path))
+            {
+                return Err("invalid approved Markdown projection".into());
+            }
+            let snapshot = digest(&serde_json::to_vec(&json!([
+                source,
+                job.approval.policy_version,
+                generation,
+                commit,
+                git_policy,
+                docs,
+            ]))?);
+            let rows = docs
+                .iter()
+                .map(|doc| Projection {
+                    path: &doc.path,
+                    source_path: &doc.source_path,
+                    item: &doc.item,
+                    kind: &doc.kind,
+                    line: Some(doc.line as i64),
+                    markdown: &doc.markdown,
+                    origins: None,
+                })
+                .collect::<Vec<_>>();
+            (snapshot, rows)
+        }
+        Projected::Generated(docs) => {
+            let snapshot = digest(&serde_json::to_vec(&json!([
+                "docs-mcp-generated-markdown-v1",
+                source_kind,
+                source,
+                job.approval.policy_version,
+                generation,
+                commit,
+                git_policy,
+                docs,
+            ]))?);
+            let rows = docs
+                .iter()
+                .map(|doc| -> Result<Projection<'_>> {
+                    let (path, line) = doc.primary().ok_or("missing primary origin")?;
+                    Ok(Projection {
+                        path: &doc.path,
+                        source_path: path,
+                        item: &doc.item,
+                        kind: &doc.kind,
+                        line: line.map(|line| line as i64),
+                        markdown: &doc.markdown,
+                        origins: Some(serde_json::to_value(&doc.origins)?),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (snapshot, rows)
+        }
+    };
+    let mut byte_count = 0;
+    for doc in &docs {
+        byte_count += doc.markdown.len()
+            + doc.path.len()
+            + doc.source_path.len()
+            + doc.item.len()
+            + doc.kind.len()
+            + 32;
+        if let Some(origins) = &doc.origins {
+            byte_count += serde_json::to_vec(origins)?.len();
+        }
+        if byte_count > SNAPSHOT_BYTES {
+            return Err("Markdown projection exceeds byte limit".into());
+        }
+    }
+    if docs.len() > DOCUMENTS || docs.windows(2).any(|docs| docs[0].path >= docs[1].path) {
+        return Err("invalid approved Markdown projection".into());
+    }
     tx.query_one("SELECT pg_advisory_xact_lock(-4::bigint)", &[])
         .await?;
     let (count, existing): (i64, bool) = {
         let row = tx.query_one(
-            "SELECT coalesce(sum(byte_count),0)::bigint, coalesce(bool_or(source_id = $1 AND digest = $2),false)
+            "SELECT (coalesce(sum(byte_count),0) + (SELECT coalesce(sum(octet_length(receipt::text)),0)
+                         FROM git_catalog.markdown_build_receipts))::bigint, coalesce(bool_or(source_id = $1 AND digest = $2),false)
              FROM git_catalog.markdown_snapshots",
             &[&source, &snapshot],
         ).await?;
         (row.get(0), row.get(1))
     };
-    if !existing && count + byte_count as i64 > QUOTA {
+    let receipt_bytes = receipt
+        .map(serde_json::to_vec)
+        .transpose()?
+        .map_or(0, |bytes| bytes.len() as i64);
+    if count + receipt_bytes + if existing { 0 } else { byte_count as i64 } > QUOTA {
         return Err("Markdown storage quota exceeded".into());
     }
     if repo.is_none() {
@@ -425,32 +580,44 @@ async fn publish(
         )
         .await?;
     }
-    if existing {
+    if existing && repo.is_none() {
         tx.execute(
             "UPDATE git_catalog.markdown_snapshots SET retired_at = NULL, etag = $3, artifact_digest = $4
              WHERE source_id = $1 AND digest = $2",
             &[&source, &snapshot, &etag, &artifact],
-        )
-        .await?;
-        return Ok(());
+        ).await?;
     }
-    tx.execute(
-        "INSERT INTO git_catalog.markdown_snapshots
-           (source_id,digest,artifact_digest,policy_version,repository_id,generation_id,commit_oid,git_policy_version,byte_count,etag)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-        &[&source,&snapshot,&artifact,&job.approval.policy_version,&repo,&generation,&commit,&git_policy,&(byte_count as i64),&etag],
-    ).await?;
-    for batch in docs.chunks(256) {
-        let paths: Vec<_> = batch.iter().map(|doc| doc.path.as_str()).collect();
-        let source_paths: Vec<_> = batch.iter().map(|doc| doc.source_path.as_str()).collect();
-        let items: Vec<_> = batch.iter().map(|doc| doc.item.as_str()).collect();
-        let kinds: Vec<_> = batch.iter().map(|doc| doc.kind.as_str()).collect();
-        let lines: Vec<_> = batch.iter().map(|doc| doc.line as i64).collect();
-        let bodies: Vec<_> = batch.iter().map(|doc| doc.markdown.as_bytes()).collect();
+    if !existing {
         tx.execute(
-            "INSERT INTO git_catalog.markdown_documents
-              SELECT $1,$2,p,s,i,k,l,b FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::bigint[],$8::bytea[])
-              AS docs(p,s,i,k,l,b)", &[&source,&snapshot,&paths,&source_paths,&items,&kinds,&lines,&bodies],
+            "INSERT INTO git_catalog.markdown_snapshots
+               (source_id,digest,artifact_digest,policy_version,repository_id,generation_id,commit_oid,git_policy_version,byte_count,etag,source_kind)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            &[&source,&snapshot,&artifact,&job.approval.policy_version,&repo,&generation,&commit,&git_policy,&(byte_count as i64),&etag,&source_kind],
+        ).await?;
+        for batch in docs.chunks(256) {
+            let paths: Vec<_> = batch.iter().map(|doc| doc.path).collect();
+            let source_paths: Vec<_> = batch.iter().map(|doc| doc.source_path).collect();
+            let items: Vec<_> = batch.iter().map(|doc| doc.item).collect();
+            let kinds: Vec<_> = batch.iter().map(|doc| doc.kind).collect();
+            let lines: Vec<_> = batch.iter().map(|doc| doc.line).collect();
+            let bodies: Vec<_> = batch.iter().map(|doc| doc.markdown.as_bytes()).collect();
+            let origins: Vec<_> = batch.iter().map(|doc| doc.origins.as_ref()).collect();
+            tx.execute(
+                "INSERT INTO git_catalog.markdown_documents
+                   (source_id,digest,path,source_path,item,kind,line,markdown,source_kind,origins)
+                 SELECT $1,$2,p,s,i,k,l,b,$9,o FROM
+                 unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::bigint[],$8::bytea[],$10::jsonb[])
+                 AS docs(p,s,i,k,l,b,o)",
+                &[&source,&snapshot,&paths,&source_paths,&items,&kinds,&lines,&bodies,&source_kind,&origins],
+            ).await?;
+        }
+    }
+    if let Some(receipt) = receipt {
+        let key = job.build_key.as_deref().ok_or("missing build identity")?;
+        tx.execute(
+            "INSERT INTO git_catalog.markdown_build_receipts
+              (job_id,attempt,source_id,snapshot_digest,build_key,receipt) VALUES ($1,$2,$3,$4,$5,$6)",
+            &[&job.id, &job.attempt, &source, &snapshot, &key, &receipt],
         ).await?;
     }
     Ok(())

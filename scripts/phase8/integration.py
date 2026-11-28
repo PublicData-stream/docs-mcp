@@ -349,7 +349,7 @@ def rehearse(args, refs, work, version):
         target.compose("run", "--rm", "--no-deps", "-T", "sync", "--recover", "--repository", repo, timeout=75)
         target.one_shot("migrate")
         target.one_shot("migrate")
-        assert phase2.sql(target, "SELECT max(version) FROM git_catalog.migrations") == "9"
+        assert phase2.sql(target, "SELECT max(version) FROM git_catalog.migrations") == "10"
         open_stack(target)
         wire = phase5.Wire(target)
         wire.validate_registry(host_rejection=(403, 404, 421))

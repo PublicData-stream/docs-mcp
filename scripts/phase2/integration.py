@@ -140,9 +140,9 @@ def restore_v8(stack):
     assert sql(stack, "SELECT count(*) FROM git_catalog.markdown_approvals") == "0"
     sql(stack, """BEGIN;
         DROP VIEW git_catalog.readable_markdown_documents, git_catalog.readable_markdown_snapshots;
-        DROP TABLE git_catalog.markdown_documents, git_catalog.markdown_snapshots,
+        DROP TABLE git_catalog.markdown_build_receipts, git_catalog.markdown_documents, git_catalog.markdown_snapshots,
                    git_catalog.markdown_jobs, git_catalog.markdown_approvals;
-        DELETE FROM git_catalog.migrations WHERE version = 9; COMMIT;""")
+        DELETE FROM git_catalog.migrations WHERE version IN (9,10); COMMIT;""")
 
 
 def restore_v7(stack):

@@ -1,4 +1,4 @@
-"""Bounded framing shared by the trusted runner and its disposable guest."""
+"""Bounded framing shared by Sync and the trusted builder supervisor."""
 
 import json
 import struct
