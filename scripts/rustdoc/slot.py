@@ -54,6 +54,11 @@ class Slot:
         info = root.stat()
         if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o711:
             raise ValueError("slot root must have root ownership and mode 0711")
+        for parent in root.parents:
+            info = parent.lstat()
+            if (info.st_uid != 0 or not stat.S_ISDIR(info.st_mode)
+                    or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                raise ValueError("slot root requires root-controlled directory ancestry")
         if uid <= 0 or uid == WORKER or gid <= 0 or gid == WORKER:
             raise ValueError("invalid supervisor identity")
         for lookup in (pwd.getpwuid, grp.getgrgid):

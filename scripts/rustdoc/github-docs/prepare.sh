@@ -10,6 +10,8 @@ plugin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$plugin/pins.env"
 image="$1"
 checkout="$(realpath -- "$2")"
+upstream=(git --no-replace-objects -C "$checkout")
+export GIT_ATTR_NOSYSTEM=1
 if [[ ! "$image" =~ ^[a-z0-9][a-z0-9./:_-]+@sha256:[0-9a-f]{64}$ ]]; then
     echo 'GitHub Docs preparation requires an immutable local OCI digest' >&2
     exit 2
@@ -24,7 +26,8 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$scratch/workspace" "$scratch/output"
-git -C "$checkout" archive "$GITHUB_DOCS_REVISION" -- content data \
+test ! -s "$("${upstream[@]}" rev-parse --path-format=absolute --git-path info/attributes)"
+"${upstream[@]}" -c core.attributesFile=/dev/null archive "$GITHUB_DOCS_REVISION" -- content data \
     | tar -xf - -C "$scratch/workspace"
 
 (

@@ -12,9 +12,11 @@ checkout="$(realpath -- "$1")"
 node_archive="$(realpath -- "$2")"
 tag="$3"
 docker=(docker --host unix:///run/docker.sock)
+upstream=(git --no-replace-objects -C "$checkout")
+export GIT_ATTR_NOSYSTEM=1
 
-git -C "$checkout" cat-file -e "$GITHUB_DOCS_REVISION^{commit}"
-printf '%s  %s\n' "$NODE_SHA256" "$node_archive" | sha256sum --check
+"${upstream[@]}" cat-file -e "$GITHUB_DOCS_REVISION^{commit}"
+test ! -s "$("${upstream[@]}" rev-parse --path-format=absolute --git-path info/attributes)"
 "${docker[@]}" pull --platform linux/amd64 "$BASE_IMAGE"
 
 scratch="$(mktemp -d /tmp/docs-mcp-github-docs-provision.XXXXXXXX)"
@@ -26,14 +28,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-git -C "$checkout" archive "$GITHUB_DOCS_REVISION" -- \
+cp --reflink=auto -- "$node_archive" "$scratch/node.tar.xz"
+printf '%s  %s\n' "$NODE_SHA256" "$scratch/node.tar.xz" | sha256sum --check
+"${upstream[@]}" -c core.attributesFile=/dev/null archive "$GITHUB_DOCS_REVISION" -- \
     .npmrc package.json package-lock.json src/eslint-rules src/search/vendor/apache-arrow-stub \
     | tar -xf - -C "$scratch/input"
 printf '%s  %s\n' "$GITHUB_DOCS_LOCK_SHA256" "$scratch/input/package-lock.json" | sha256sum --check
 python3 -B "$plugin/fetch-lock.py" "$scratch/input/package-lock.json" \
     "$plugin/registry-pins.json" "$scratch/input/tarballs"
 
-tar -xJf "$node_archive" -C "$scratch/context/node" --strip-components=1
+tar -xJf "$scratch/node.tar.xz" -C "$scratch/context/node" --strip-components=1
 # All lifecycle scripts and native work are offline. The only writable
 # paths are bounded tmpfs mounts and stdout is a size-limited tar.
 (
@@ -65,7 +69,7 @@ tar -xJf "$node_archive" -C "$scratch/context/node" --strip-components=1
 
 # Keep upstream code and required static configuration in the runtime
 # image. Article bodies and contributor data arrive only in the Git bundle.
-git -C "$checkout" archive "$GITHUB_DOCS_REVISION" -- \
+"${upstream[@]}" -c core.attributesFile=/dev/null archive "$GITHUB_DOCS_REVISION" -- \
     config src tsconfig.json package.json LICENSE LICENSE-CODE \
     | tar -xf - -C "$scratch/context/app" \
         --exclude='src/*/tests' --exclude='src/*/tests/*' --exclude='src/fixtures' \

@@ -397,7 +397,6 @@ pub async fn claim(
                 AND ($3::text IS NULL OR NOT EXISTS (
                     SELECT FROM git_catalog.markdown_jobs active
                     WHERE active.runner_fingerprint IS NOT NULL AND active.state = 'running'
-                      AND active.lease_until > clock_timestamp()
                 ))
                 AND (j.generation_id, j.commit_oid, j.git_policy_version)
                      IS NOT DISTINCT FROM (tip.generation_id, tip.peeled_commit, tip.policy_version)

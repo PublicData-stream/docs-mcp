@@ -1,7 +1,8 @@
 """Fetch the exact Cargo lock inputs and create an offline directory source."""
 
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import file_digest, sha256
+from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -94,10 +95,10 @@ def extract(root, archives, vendor):
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= PACKAGE_BYTES:
                 raise ValueError(f"Invalid registry archive {stem}")
-            if file_digest(source, "sha256").hexdigest() != checksum:
+            archive = source.read(PACKAGE_BYTES + 1)
+            if len(archive) != info.st_size or sha256(archive).hexdigest() != checksum:
                 raise ValueError(f"Registry archive changed: {stem}")
-            source.seek(0)
-            with tarfile.open(fileobj=source, mode="r|gz") as crate:
+            with tarfile.open(fileobj=BytesIO(archive), mode="r|gz") as crate:
                 for member in crate:
                     path = PurePosixPath(member.name)
                     total_bytes += member.size
