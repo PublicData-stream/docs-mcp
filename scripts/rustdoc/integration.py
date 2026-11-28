@@ -1145,6 +1145,30 @@ def configure_builders(stack, override, tag, builder_image, profiles, review_fil
     certificates(stack, builder_image, profiles, fixture_profiles=fixture_profiles)
 
 
+def qualify_pruning(stack, wire, request):
+    selected = request["document"]["source"]
+    source_id = selected["source_id"]
+    stack.compose("start", "serve", "sync", "feed", "proxy")
+    eventually(lambda: stack.exec("serve", "wget", "-T", "2", "-qO", "/dev/null",
+                                  "http://127.0.0.1:8081/healthz", expected=None).returncode == 0)
+    page = {"sources": [selected], "page": {"limit": 1}}
+    cursor = wire.call("markdown.find", page)["next_cursor"]
+    assert cursor
+    page["page"]["cursor"] = cursor
+    stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", source_id)
+    wire.call("markdown.find", page, error="object_unavailable")
+    wire.call("markdown.read", request, error="object_unavailable")
+    stack.compose("restart", "sync")
+    eventually(lambda: phase2.sql(stack, f"""
+        SELECT (SELECT count(*) FROM git_catalog.markdown_snapshots WHERE source_id = '{source_id}'),
+               (SELECT count(*) FROM git_catalog.markdown_documents WHERE source_id = '{source_id}'),
+               (SELECT count(*) FROM git_catalog.markdown_build_receipts WHERE source_id = '{source_id}')
+    """) == "0|0|0")
+    wire.call("markdown.find", page, error="object_unavailable")
+    wire.call("markdown.read", request, error="object_unavailable")
+    print("Revocation fenced exact reads and continuation before and after pruning", flush=True)
+
+
 def transcript(tag, builder_image, github_image, sysroot_fixture_image, backup_path, rollback_path, schema10_path,
                example_output):
     real_github_profile = (builder_profile(github_image, "github_docs", GITHUB_DOCS_IMPLEMENTATION,
@@ -1220,8 +1244,9 @@ def transcript(tag, builder_image, github_image, sysroot_fixture_image, backup_p
         assert phase2.sql(stack, """
             SELECT has_table_privilege('gh_docs_serve','git_catalog.markdown_documents','SELECT'),
                 has_table_privilege('gh_docs_serve','git_catalog.readable_markdown_documents','UPDATE'),
+                has_table_privilege('gh_docs_serve','git_catalog.markdown_build_receipts','SELECT'),
                 has_table_privilege('gh_docs_sync','git_catalog.markdown_approvals','INSERT')
-        """) == "f|f|f"
+        """) == "f|f|f|f"
 
         assert wire.call("markdown.read", legacy)["data"] == "historical α Markdown"
         register(stack, approval_file, HOSTED_SOURCE, {
@@ -1413,6 +1438,11 @@ def transcript(tag, builder_image, github_image, sysroot_fixture_image, backup_p
         record = phase8.backup.verify(backup_path, digest)["catalog"]
         assert record["schema"] == 11 and any(snapshot["source_id"] == GIT_SOURCE
                                              for snapshot in record["markdown_snapshots"])
+        print(json.dumps({"backup_manifest_sha256": {"9": rollback_digest, "10": schema10_digest, "11": digest},
+                          "markdown_snapshots": record["markdown_snapshots"], "builders": record["builders"]},
+                         sort_keys=True), flush=True)
+        if container_snapshot:
+            qualify_pruning(stack, wire, container_snapshot[0])
     return (digest, doc, expected, legacy, rollback_digest, github_snapshot, schema10_digest,
             [snapshot for snapshot in ((sysroot_request, sysroot_expected), container_snapshot) if snapshot])
 
