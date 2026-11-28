@@ -35,7 +35,9 @@ jobs:
       - name: Check offline
         run: scripts/phase0/check-rust.sh
       - name: Check builder metadata, framing, and archives
-        run: python3 -B -m unittest discover -s scripts/rustdoc -p test_builders.py
+        run: |
+          python3 -B -m unittest discover -s scripts/rustdoc -p test_builders.py
+          python3 -B -m unittest discover -s scripts/rustdoc/sysroot -p test_provision.py
       - name: Check release source and artifact validation
         run: |
           python3 -B scripts/phase8/release_version.py

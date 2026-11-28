@@ -2,6 +2,7 @@
 
 import json
 import struct
+import time
 from dataclasses import dataclass
 
 
@@ -12,6 +13,22 @@ DOCUMENTS_BYTES = 40 * 1024 * 1024
 GITHUB_DOCS_IMPLEMENTATION = "github-docs-1"
 GITHUB_DOCS_TOOLCHAIN = "node-26_13_1-npm-11_20_0"
 GITHUB_DOCS_REVIEW = "github-docs-review.json"
+SYSROOT_RUNTIME = "rust-sysroot"
+SYSROOT_IMPLEMENTATION = "rust-sysroot-1"
+SYSROOT_TOOLCHAIN = "rust-1_100_1"
+SYSROOT_REVIEW = "sysroot-review.json"
+SYSROOT_REVIEW_BYTES = 32 * 1024**2
+SYSROOT_BUNDLE_BYTES = 512 * 1024**2
+SYSROOT_OUTPUT_BYTES = 512 * 1024**2
+SYSROOT_ENTRY_BYTES = 8 * 1024**2
+SYSROOT_EXPORT_FILES = 100_000
+SYSROOT_TRANSFER_SECONDS = 240
+SYSROOT_ARTIFACTS = (
+    ("sysroot-manifest.json", 256 * 1024),
+    ("alloc.json", 192 * 1024**2),
+    ("core.json", 192 * 1024**2),
+    ("std.json", 192 * 1024**2),
+)
 PID_LIMIT = 512
 SCRATCH_INODES = 131_072
 
@@ -22,6 +39,7 @@ class RuntimeLimits:
     memory_gib: int
     scratch_gib: int
     execution_seconds: int
+    scratch_inodes: int = SCRATCH_INODES
 
     @property
     def scratch_bytes(self):
@@ -31,7 +49,33 @@ class RuntimeLimits:
 RUNTIMES = {
     "standard": RuntimeLimits(4, 8, 16, 1050),
     "github-docs": RuntimeLimits(6, 12, 24, 1800),
+    SYSROOT_RUNTIME: RuntimeLimits(12, 24, 64, 5400, 524_288),
 }
+
+
+class DeadlineStream:
+    """Set an absolute deadline for all socket calls within one transfer."""
+
+    def __init__(self, sock, seconds):
+        self.sock = sock
+        self.deadline = time.monotonic() + seconds
+
+    def prepare(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("builder transfer deadline expired")
+        self.sock.settimeout(remaining)
+
+    def read(self, count):
+        self.prepare()
+        return self.sock.recv(count)
+
+    def write(self, data):
+        self.prepare()
+        return self.sock.send(data)
+
+    def flush(self):
+        pass
 
 
 def read_exact(reader, size):

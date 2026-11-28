@@ -2,15 +2,15 @@
 """Trusted host supervisor for offline documentation containers."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from errno import ENOSPC
 import fcntl
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import socket
 import ssl
@@ -21,7 +21,10 @@ import time
 import uuid
 
 from wire import (BUNDLE_BYTES, DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_TOOLCHAIN,
-                  JSON_BYTES, PID_LIMIT, RUNTIMES, read_body, read_header, write_body, write_header)
+                  JSON_BYTES, PID_LIMIT, RUNTIMES, SYSROOT_ARTIFACTS, SYSROOT_BUNDLE_BYTES,
+                  SYSROOT_IMPLEMENTATION, SYSROOT_OUTPUT_BYTES, SYSROOT_RUNTIME, SYSROOT_TOOLCHAIN,
+                  SYSROOT_TRANSFER_SECONDS, DeadlineStream, read_body, read_header, write_body,
+                  write_header)
 
 
 PROTOCOL = 2
@@ -31,14 +34,48 @@ LABEL = "org.docs-mcp.builder-installation"
 ENTRYPOINT = ["/usr/local/bin/python3", "-EsB", "/opt/builder/workload.py"]
 
 
-def rpc(config, tls, request, outgoing=None, incoming=None):
+def sample_sysroot_usage(scope, work, usage):
+    scratch = os.statvfs(work)
+    for name, count in (
+        ("scratch_bytes", (scratch.f_blocks - scratch.f_bfree) * scratch.f_frsize),
+        ("scratch_inodes", scratch.f_files - scratch.f_ffree),
+    ):
+        usage[name] = max(usage.get(name, 0), count)
+    try:
+        memory = int((scope / "memory.peak").read_text())
+        cpu = dict(line.split() for line in (scope / "cpu.stat").read_text().splitlines())
+        usage["memory_bytes"] = max(usage.get("memory_bytes", 0), memory)
+        usage["cpu_usec"] = max(usage.get("cpu_usec", 0), int(cpu["usage_usec"]))
+    except FileNotFoundError:
+        # Docker can remove the cgroup as soon as the container exits.
+        pass
+
+
+def rpc(config, tls, request, outgoing=(), incoming=None, *, sysroot=False):
+    if isinstance(outgoing, Path):
+        outgoing = (outgoing,)
     with socket.create_connection((config.host, config.port), timeout=10) as tcp:
         with tls.wrap_socket(tcp, server_hostname=config.server_name) as sock:
-            sock.settimeout(680 if request["operation"] == "lease" else 90 if outgoing else 10)
+            lease = request["operation"] == "lease"
+            envelope = {"version": PROTOCOL, "request": request}
+            if sysroot and (lease or outgoing):
+                transfer = DeadlineStream(sock, SYSROOT_TRANSFER_SECONDS)
+                write_header(transfer, envelope)
+                for body in outgoing:
+                    write_body(transfer, body)
+                # Sync may spend time exporting the lease or validating the completed JSON.
+                header = read_header(DeadlineStream(sock, 680 if lease else SYSROOT_TRANSFER_SECONDS))
+                if incoming is not None and header["status"] == "job":
+                    if header["version"] != PROTOCOL:
+                        raise ValueError("wrong builder runner protocol")
+                    read_body(DeadlineStream(sock, SYSROOT_TRANSFER_SECONDS), header["body_bytes"],
+                              SYSROOT_BUNDLE_BYTES, incoming)
+                return header
+            sock.settimeout(680 if lease else 90 if outgoing else 10)
             with sock.makefile("rwb") as stream:
-                write_header(stream, {"version": PROTOCOL, "request": request})
-                if outgoing is not None:
-                    write_body(stream, outgoing)
+                write_header(stream, envelope)
+                for body in outgoing:
+                    write_body(stream, body)
                 header = read_header(stream)
                 if incoming is not None and header["status"] == "job":
                     if header["version"] != PROTOCOL:
@@ -76,6 +113,8 @@ class Profile:
     def runtime(self):
         if self.builder == "github_docs" and self.implementation == GITHUB_DOCS_IMPLEMENTATION:
             return "github-docs"
+        if self.builder == "rust_sysroot_rustdoc" and self.implementation == SYSROOT_IMPLEMENTATION:
+            return SYSROOT_RUNTIME
         return "standard"
 
     @property
@@ -83,16 +122,19 @@ class Profile:
         return RUNTIMES[self.runtime]
 
     @property
-    def artifact(self):
+    def artifacts(self):
         if self.builder == "git_rustdoc":
-            return "rustdoc.json", JSON_BYTES
+            return (("rustdoc.json", JSON_BYTES),)
         if self.runtime == "github-docs":
-            return "documents.json", DOCUMENTS_BYTES
-        return "projection.json", DOCUMENTS_BYTES
+            return (("documents.json", DOCUMENTS_BYTES),)
+        if self.runtime == SYSROOT_RUNTIME:
+            return SYSROOT_ARTIFACTS
+        return (("projection.json", DOCUMENTS_BYTES),)
 
     @classmethod
     def load(cls, path, fixture):
-        data = path.read_bytes()
+        with path.open("rb") as source:
+            data = source.read(4097)
         if len(data) > 4096:
             raise ValueError("builder profile file too large")
         profile = cls(**json.loads(data))
@@ -108,6 +150,9 @@ class Profile:
         elif profile.runtime == "github-docs":
             if profile.toolchain != GITHUB_DOCS_TOOLCHAIN:
                 raise ValueError("wrong GitHub Docs toolchain")
+        elif profile.runtime == SYSROOT_RUNTIME:
+            if profile.toolchain != SYSROOT_TOOLCHAIN:
+                raise ValueError("wrong Rust sysroot toolchain")
         elif not fixture or profile.implementation != "synthetic-1":
             raise ValueError("requested builder is disabled")
         return profile
@@ -191,7 +236,7 @@ class Docker:
                 or work.resolve(strict=True) != work or any("," in str(path) for path in (source, work))):
             raise ValueError("untrusted scratch mount path")
         limits = self.limits
-        if self.runtime == "github-docs":
+        if self.runtime != "standard":
             argument = [self.runtime, *argument]
         container = self.call(
             "container", "create", "--pull=never", "--init", "--user=12001:12001",
@@ -232,8 +277,10 @@ class Docker:
         if actual != allowed:
             raise PermissionError("unexpected Docker mount")
 
-    def execute(self, container, seconds, active=None):
+    def execute(self, container, seconds, active=None, *, usage_paths=None):
         started = time.monotonic()
+        next_check = started + 10
+        usage = {}
         with subprocess.Popen(
             [*self.prefix, "container", "start", "--attach", container],
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
@@ -241,64 +288,93 @@ class Docker:
         ) as child:
             try:
                 while child.poll() is None:
+                    if usage_paths is not None:
+                        sample_sysroot_usage(*usage_paths, usage)
                     remaining = started + seconds - time.monotonic()
                     if remaining <= 0:
                         return "timeout"
                     try:
-                        child.wait(timeout=min(remaining, 10))
+                        child.wait(timeout=min(remaining, 1 if usage_paths is not None else 10))
                     except subprocess.TimeoutExpired:
-                        if active is not None and not active():
-                            return "timeout"
+                        if time.monotonic() >= next_check:
+                            if active is not None and not active():
+                                return "timeout"
+                            next_check = time.monotonic() + 10
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+                if usage_paths is not None:
+                    sample_sysroot_usage(*usage_paths, usage)
+                    usage["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                    print(f"sysroot build usage: {json.dumps(usage, sort_keys=True)}", flush=True)
         record = self.inspect(container)["State"]
         if record["Running"]:
             return "confinement"
         if record["OOMKilled"]:
             return "resource_limit"
-        return {0: None, 42: "confinement", 43: "missing_prerequisite"}.get(
+        return {0: None, 42: "confinement", 43: "missing_prerequisite",
+                45: "invalid_artifact", 46: "resource_limit"}.get(
             record["ExitCode"], "workload_failed"
         )
 
 
-def collect(slot, artifact):
-    """Copy only the expected regular artifact after the workload has stopped."""
-    name, limit = artifact
-    directory = os.open(Path(slot["work"]) / "run", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    output = Path(slot["input"]) / name
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
-        with os.fdopen(fd, "rb") as source, output.open("xb") as target:
+def collect(slot, artifacts, total_limit):
+    """Check the entire artifact set before copying any bytes into the supervisor mount."""
+    with ExitStack() as sources:
+        directory = os.open(Path(slot["work"]) / "run", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        sources.callback(os.close, directory)
+        device = os.fstat(directory).st_dev
+        inputs = []
+        total = 0
+        for name, limit in artifacts:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=directory)
+            source = sources.enter_context(os.fdopen(fd, "rb"))
             info = os.fstat(source.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 12001
-                    or info.st_dev != os.fstat(directory).st_dev or not 0 < info.st_size <= limit):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (info.st_uid, info.st_gid) != (12001, 12001) or info.st_dev != device
+                    or not 0 < info.st_size <= limit):
                 raise ValueError("invalid builder artifact")
-            remaining = info.st_size
-            while remaining:
-                data = source.read(min(remaining, 64 * 1024))
-                if not data:
-                    raise ValueError("truncated builder artifact")
-                target.write(data)
-                remaining -= len(data)
-            if source.read(1):
-                raise ValueError("unexpected builder artifact bytes")
-    finally:
-        os.close(directory)
-    with output.open("rb") as artifact:
-        digest = file_digest(artifact, "sha256").hexdigest()
-    return output, {"name": name, "bytes": output.stat().st_size, "sha256": digest}
+            total += info.st_size
+            if total > total_limit:
+                raise ValueError("builder artifact set exceeds byte limit")
+            inputs.append((name, source, info.st_size))
+        outgoing = []
+        descriptors = []
+        try:
+            for name, source, size in inputs:
+                output = Path(slot["input"]) / name
+                with output.open("xb") as target:
+                    outgoing.append(output)
+                    digest = sha256()
+                    remaining = size
+                    while remaining:
+                        data = source.read(min(remaining, 64 * 1024))
+                        if not data:
+                            raise ValueError("truncated builder artifact")
+                        target.write(data)
+                        digest.update(data)
+                        remaining -= len(data)
+                    if source.read(1):
+                        raise ValueError("unexpected builder artifact bytes")
+                descriptors.append({"name": name, "bytes": size, "sha256": digest.hexdigest()})
+        except (OSError, ValueError):
+            for output in outgoing:
+                output.unlink(missing_ok=True)
+            raise
+        return outgoing, descriptors
 
 
 def run_once(config, tls, docker, profile, installation, slot):
     inputs = Path(slot["input"])
     bundle = inputs / "job.tar"
-    job = rpc(config, tls, {"operation": "lease"}, incoming=bundle)
+    sysroot = profile.runtime == SYSROOT_RUNTIME
+    job = rpc(config, tls, {"operation": "lease"}, incoming=bundle, sysroot=sysroot)
     if job["status"] != "job":
         return job["status"]
     if (job["identity"]["profile"] != vars(profile)
-            or job["expected_artifacts"] != [list(profile.artifact)]
+            or job["expected_artifacts"] != [list(artifact) for artifact in profile.artifacts]
             or not HEX.fullmatch(job["build_key"])
             or str(uuid.UUID(job["job_id"])) != job["job_id"]
             or type(job["attempt"]) is not int or not 1 <= job["attempt"] <= 3):
@@ -322,15 +398,20 @@ def run_once(config, tls, docker, profile, installation, slot):
         arguments = ["fixture"] if profile.implementation == "synthetic-1" else []
         if active():
             with docker.workload(slot, installation, arguments, deadline) as container:
-                failure = docker.execute(container, deadline, active)
+                usage_paths = None
+                if sysroot:
+                    scope = Path("/sys/fs/cgroup") / installation["slice"] / f"docker-{container}.scope"
+                    usage_paths = (scope, slot["work"])
+                failure = docker.execute(container, deadline, active, usage_paths=usage_paths)
     if failure is None:
         try:
-            outgoing, artifact = collect(slot, profile.artifact)
-        except (OSError, ValueError):
-            failure = "invalid_artifact"
+            total_limit = SYSROOT_OUTPUT_BYTES if sysroot else profile.artifacts[0][1]
+            outgoing, artifacts = collect(slot, profile.artifacts, total_limit)
+        except (OSError, ValueError) as error:
+            failure = "resource_limit" if getattr(error, "errno", None) == ENOSPC else "invalid_artifact"
         else:
-            return rpc(config, tls, {"operation": "complete", **identity, "artifacts": [artifact]},
-                       outgoing=outgoing)["status"]
+            return rpc(config, tls, {"operation": "complete", **identity, "artifacts": artifacts},
+                       outgoing=outgoing, sysroot=sysroot)["status"]
     return rpc(config, tls, {"operation": "fail", **identity, "reason": failure})["status"]
 
 def main():

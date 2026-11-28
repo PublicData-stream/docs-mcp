@@ -1,0 +1,29 @@
+--- a/src/bootstrap/src/core/build_steps/doc.rs
++++ b/src/bootstrap/src/core/build_steps/doc.rs
+@@ -733,7 +733,6 @@
+ 
+         let mut cargo = doc_std(
+             builder,
+-            self.format,
+             self.build_compiler,
+             target,
+             &target_dir,
+@@ -819,7 +818,6 @@
+ /// Prepare a Cargo command for building the documentation for public standard library crates.
+ fn doc_std(
+     builder: &Builder<'_>,
+-    format: DocumentationFormat,
+     build_compiler: Compiler,
+     target: TargetSelection,
+     target_dir: &Path,
+@@ -851,9 +849,7 @@
+         cargo.rustdocflag(arg);
+     }
+ 
+-    // This is needed for cargo-semver-checks and potentially other downstream tools that consume
+-    // the JSON data.
+-    if format == DocumentationFormat::Json || builder.config.library_docs_private_items {
++    if builder.config.library_docs_private_items {
+         cargo.rustdocflag("--document-private-items").rustdocflag("--document-hidden-items");
+     }
+     cargo

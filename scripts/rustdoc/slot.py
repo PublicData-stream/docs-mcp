@@ -15,7 +15,7 @@ import subprocess
 import time
 import uuid
 
-from wire import RUNTIMES, SCRATCH_INODES
+from wire import RUNTIMES
 
 WORKER = 12001
 HEX_ID = re.compile(r"[a-f0-9]{64}")
@@ -126,7 +126,7 @@ class Slot:
             # Use 256 groups on the 24 GiB image so mkfs does not round the inode count up.
             group_layout = ["-g", "24576"] if self.runtime_profile == "github-docs" else []
             tool("/usr/sbin/mkfs.ext4", "-q", "-F", "-b", "4096", *group_layout,
-                 "-N", str(SCRATCH_INODES), "-m", "0",
+                 "-N", str(self.limits.scratch_inodes), "-m", "0",
                  "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", str(self.backing))
             tool("/usr/sbin/losetup", "--find", "--show", "--nooverlap", str(self.backing))
             loop = self.associated_device()
@@ -144,7 +144,7 @@ class Slot:
             os.chown(target, WORKER, WORKER)
             target.chmod(0o755)
             actual = os.statvfs(target)
-            if (actual.f_files > SCRATCH_INODES
+            if (actual.f_files > self.limits.scratch_inodes
                     or actual.f_blocks * actual.f_frsize > self.limits.scratch_bytes):
                 raise ValueError("scratch filesystem exceeds its limits")
         except (OSError, ValueError, subprocess.SubprocessError):

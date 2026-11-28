@@ -13,7 +13,9 @@ import time
 import tomllib
 
 from wire import (BUNDLE_BYTES, DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_REVIEW,
-                  GITHUB_DOCS_TOOLCHAIN, JSON_BYTES, PID_LIMIT, RUNTIMES, SCRATCH_INODES)
+                  GITHUB_DOCS_TOOLCHAIN, JSON_BYTES, PID_LIMIT, RUNTIMES, SYSROOT_BUNDLE_BYTES,
+                  SYSROOT_ENTRY_BYTES, SYSROOT_EXPORT_FILES, SYSROOT_IMPLEMENTATION, SYSROOT_REVIEW,
+                  SYSROOT_REVIEW_BYTES, SYSROOT_RUNTIME, SYSROOT_TOOLCHAIN)
 
 
 CARGO = "/opt/rust-nightly/bin/cargo"
@@ -26,15 +28,24 @@ WORK = Path("/work/run")
 INPUT = Path("/input")
 
 
-def unpack(bundle, root, *, workspace_bundle, github_docs=False):
+def unpack(bundle, root, *, workspace_bundle, github_docs=False, sysroot=False):
     """Extract only bounded ordinary entries into a fresh job directory."""
     seen = set()
     total = 0
+    cap = SYSROOT_BUNDLE_BYTES if sysroot else BUNDLE_BYTES
+    entry_limit = SYSROOT_EXPORT_FILES + 1 if sysroot else 20_000
     with tarfile.open(bundle, "r|" if workspace_bundle else "r|gz") as archive:
         for index, member in enumerate(archive):
             path = PurePosixPath(member.name)
             total += member.size
-            if github_docs:
+            if sysroot:
+                allowed = ((member.name == SYSROOT_REVIEW and member.size <= SYSROOT_REVIEW_BYTES)
+                           or (len(path.parts) >= 2 and path.parts[0] == "workspace"
+                               and member.size <= SYSROOT_ENTRY_BYTES
+                               and all(part.lower() != ".git" for part in path.parts)
+                               and not member.name.endswith((".cargo/config", ".cargo/config.toml"))
+                               and not member.name.startswith("workspace/library/backtrace/")))
+            elif github_docs:
                 allowed = (member.name == GITHUB_DOCS_REVIEW or
                            (len(path.parts) >= 2 and path.parts[0] == "workspace"))
             else:
@@ -44,7 +55,7 @@ def unpack(bundle, root, *, workspace_bundle, github_docs=False):
                     or ".." in path.parts or len(path.parts) > 66
                     or len(member.name.encode()) > 1100
                     or any(c in member.name for c in "\\:\x00\r\n")
-                    or path in seen or index >= 20_000 or total > BUNDLE_BYTES
+                    or path in seen or index >= entry_limit or member.size < 0 or total > cap
                     or member.pax_headers or member.type == tarfile.GNUTYPE_SPARSE
                     or (not member.isfile() and (workspace_bundle or not member.isdir()))
                     or not allowed):
@@ -62,6 +73,8 @@ def unpack(bundle, root, *, workspace_bundle, github_docs=False):
             destination.chmod(0o755 if not github_docs and member.mode & 0o111 else 0o644)
     if github_docs and PurePosixPath(GITHUB_DOCS_REVIEW) not in seen:
         raise ValueError("missing GitHub Docs review manifest")
+    if sysroot and PurePosixPath(SYSROOT_REVIEW) not in seen:
+        raise ValueError("missing Rust sysroot review manifest")
 
 
 def status(pid):
@@ -92,7 +105,8 @@ def verify_boundary(limits):
     if not os.statvfs("/").f_flag & os.ST_RDONLY or not os.statvfs(INPUT).f_flag & os.ST_RDONLY:
         raise PermissionError("writable root or input")
     scratch = os.statvfs(WORK)
-    if (scratch.f_blocks * scratch.f_frsize > limits.scratch_bytes or scratch.f_files > SCRATCH_INODES
+    if (scratch.f_blocks * scratch.f_frsize > limits.scratch_bytes
+            or scratch.f_files > limits.scratch_inodes
             or not scratch.f_flag & os.ST_NOSUID or not scratch.f_flag & os.ST_NODEV):
         raise PermissionError("unexpected scratch limits")
 
@@ -212,10 +226,10 @@ def build_github_docs():
 
 def main():
     arguments = sys.argv[1:]
-    github_docs = arguments[:1] == ["github-docs"]
-    if github_docs:
-        arguments = arguments[1:]
-    limits = RUNTIMES["github-docs" if github_docs else "standard"]
+    runtime = "standard"
+    if arguments and arguments[0] in {"github-docs", SYSROOT_RUNTIME}:
+        runtime = arguments.pop(0)
+    limits = RUNTIMES[runtime]
     try:
         verify_boundary(limits)
     except (OSError, KeyError, ValueError) as error:
@@ -248,7 +262,20 @@ def main():
         profile = job["identity"]["profile"]
         kind = profile["builder"]
         implementation = profile["implementation"]
-        if github_docs:
+        if runtime == SYSROOT_RUNTIME:
+            if (arguments or kind != "rust_sysroot_rustdoc" or implementation != SYSROOT_IMPLEMENTATION
+                    or profile["toolchain"] != SYSROOT_TOOLCHAIN or profile["contract"] != 1):
+                raise ValueError("Rust sysroot lease does not match the workload profile")
+            try:
+                from sysroot_adapter import build_sysroot
+            except ImportError:
+                return 43
+            unpack(bundle, WORK, workspace_bundle=True, sysroot=True)
+            try:
+                build_sysroot(WORK, job)
+            except FileNotFoundError:
+                return 43
+        elif runtime == "github-docs":
             if (arguments or kind != "github_docs" or implementation != GITHUB_DOCS_IMPLEMENTATION
                     or profile["toolchain"] != GITHUB_DOCS_TOOLCHAIN or profile["contract"] != 1):
                 raise ValueError("GitHub Docs lease does not match the workload profile")
@@ -272,6 +299,11 @@ def main():
         return 0
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(type(error).__name__, file=sys.stderr)
+        if runtime == SYSROOT_RUNTIME:
+            if isinstance(error, (KeyError, TypeError, ValueError, tarfile.TarError)):
+                return 45
+            if isinstance(error, OSError) and error.errno == ENOSPC:
+                return 46
         return 44
 
 
