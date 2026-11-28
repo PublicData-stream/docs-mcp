@@ -7,3 +7,4 @@ pub mod hosted;
 pub mod jobs;
 mod registry;
 pub mod sysroot;
+mod sysroot_projection;

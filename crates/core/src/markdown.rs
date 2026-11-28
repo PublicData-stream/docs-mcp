@@ -12,6 +12,7 @@ use crate::{
 pub const FORMAT: u32 = 61;
 pub const DOCUMENT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+pub const SYSROOT_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 pub const DOCUMENTS: usize = 50_000;
 pub const JSON_BYTES: usize = 128 * 1024 * 1024;
 
@@ -361,7 +362,7 @@ impl Document {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Origin {
     Repository {

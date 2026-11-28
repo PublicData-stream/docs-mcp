@@ -94,7 +94,10 @@ async fn main() -> Result<()> {
         request_flag,
         request,
     ] = args.as_slice()
-        && command == "--validate-rust-sysroot"
+        && matches!(
+            command.as_str(),
+            "--validate-rust-sysroot" | "--publish-rust-sysroot"
+        )
         && approval_flag == "--approval-file"
         && manifest_flag == "--manifest-file"
         && request_flag == "--request-id"
@@ -107,6 +110,7 @@ async fn main() -> Result<()> {
             std::path::Path::new(manifest),
             request,
             control::fixture()?.is_some(),
+            command == "--publish-rust-sysroot",
         )
         .await;
         drop(client);

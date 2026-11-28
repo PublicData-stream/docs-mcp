@@ -6,7 +6,7 @@ use std::{
     io::Read as _,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use docs_mcp_core::{
@@ -317,7 +317,11 @@ async fn lease(
         commit_oid: git.commit.to_string(),
         coordinates: &job.approval.input,
         bundle_sha256: &bundle.sha256,
-        converter_version: 1,
+        converter_version: if job.sysroot_projection.is_some() {
+            2
+        } else {
+            1
+        },
     };
     let key = identity.key()?;
     let identity = serde_json::to_value(identity)?;
@@ -488,17 +492,88 @@ async fn complete_sysroot(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(files)
     })
     .await;
-    let (job, verified) = match staged {
-        Ok(Ok(files)) => {
+    let projection = job.sysroot_projection.is_some();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(if projection { 180 } else { 240 });
+    let (job, files, verified) = match staged {
+        Ok(Ok(mut files)) => {
             tokio::task::spawn_blocking(move || {
-                let verified = sysroot::verify(&job, &artifacts, files);
-                (job, verified)
+                let verified = sysroot::verify(&job, &artifacts, &mut files, deadline);
+                let verified = if projection && Instant::now() >= deadline {
+                    Err(sysroot::ProjectionError::Budget.into())
+                } else {
+                    verified
+                };
+                (job, files, verified)
             })
             .await?
         }
-        Ok(Err(error)) => (job, Err(error)),
-        Err(error) => (job, Err(error.into())),
+        Ok(Err(error)) => (job, Vec::new(), Err(error)),
+        Err(error) => (job, Vec::new(), Err(error.into())),
     };
+    if projection {
+        let (job, result) = match verified {
+            Ok(summary) => {
+                let fixtures = crate::control::fixture()?.is_some();
+                sysroot::project(client, job, files, summary, deadline, fixtures).await
+            }
+            Err(error) => (job, Err(error)),
+        };
+        let acceptance = if let Ok((documents, receipt)) = &result {
+            let artifact = receipt["artifacts"]["manifest_sha256"]
+                .as_str()
+                .ok_or("missing verified sysroot manifest digest")?;
+            let limit = start + Duration::from_secs(235);
+            tokio::time::timeout_at(
+                limit.into(),
+                jobs::finish(
+                    client,
+                    &job,
+                    Outcome::ProjectedSysroot {
+                        artifact,
+                        docs: documents,
+                        receipt,
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err(sysroot::ProjectionError::Budget.into()))
+        } else {
+            Ok(false)
+        };
+        let accepted = match (result, acceptance) {
+            (Ok(_), Ok(accepted)) => accepted,
+            (Err(error), _) | (_, Err(error)) => {
+                #[cfg(feature = "phase6-fixtures")]
+                eprintln!("sysroot projection rejected: {error}");
+                let reason = error
+                    .downcast_ref::<sysroot::ProjectionError>()
+                    .map(sysroot::ProjectionError::reason)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<jobs::PublicationError>()
+                            .map(jobs::PublicationError::reason)
+                    })
+                    .unwrap_or("builder_invalid_artifact");
+                jobs::finish(
+                    client,
+                    &job,
+                    Outcome::Failure {
+                        reason,
+                        retry: None,
+                    },
+                )
+                .await?;
+                false
+            }
+        };
+        return respond(
+            stream,
+            json!({"status":if accepted { "accepted" } else { "rejected" }}),
+            None,
+        )
+        .await;
+    }
     let outcome = match &verified {
         Ok(summary) => Outcome::VerifiedSysroot(summary),
         Err(_error) => {

@@ -1,16 +1,20 @@
 //! Durable admission and atomic publication for generated Markdown.
 
-use std::{path::Path, time::Duration};
+use std::{io::Write, path::Path, time::Duration};
 
 use docs_mcp_core::{
     Result,
     builder::Profile,
     git::{ObjectFormat, Oid, RepositoryId},
-    markdown::{Approval, DOCUMENTS, Document, GeneratedDocument, SNAPSHOT_BYTES, digest},
+    markdown::{
+        Approval, DOCUMENTS, Document, GeneratedDocument, SNAPSHOT_BYTES, SYSROOT_SNAPSHOT_BYTES,
+        digest, digest_hex,
+    },
 };
 use docs_mcp_git::store::{LockMode, LockScope};
 use docs_mcp_storage::publication::filesystem_fence;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
 
@@ -32,6 +36,7 @@ pub struct Job {
     pub build_key: Option<String>,
     pub build_identity: Option<Value>,
     pub lease_seconds: i32,
+    pub sysroot_projection: Option<i16>,
     pub(super) github_docs_review: Option<Review>,
     pub(super) sysroot_review: Option<sysroot::Review>,
     runner_fingerprint: Option<String>,
@@ -142,13 +147,14 @@ pub async fn revoke(client: &Client, source: RepositoryId) -> Result<()> {
     Ok(())
 }
 
-/// A sysroot validation approval schedules only the explicitly named request.
+/// A sysroot approval schedules only the explicitly named request.
 pub async fn queue_sysroot(
     client: &mut Client,
     approval_path: &Path,
     review_path: &Path,
     request: Uuid,
     fixtures: bool,
+    publish: bool,
 ) -> Result<()> {
     fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
         use std::io::Read;
@@ -176,6 +182,7 @@ pub async fn queue_sysroot(
     let repo = repository.parse::<RepositoryId>()?.uuid();
     let source = approval.source_id.parse::<RepositoryId>()?.uuid();
     let version = approval.policy_version;
+    let projection = publish.then_some(sysroot::PROJECTION_VERSION);
     let mut policy = serde_json::to_value(&approval)?;
     policy["sysroot_review"] = serde_json::to_value(&review)?;
 
@@ -198,13 +205,14 @@ pub async fn queue_sysroot(
     let matches: bool = row.get("matches");
     if let Some(old) = tx
         .query_opt(
-            "SELECT source_id, policy_version FROM git_catalog.markdown_jobs WHERE job_id = $1",
+            "SELECT source_id, policy_version, sysroot_projection FROM git_catalog.markdown_jobs WHERE job_id = $1",
             &[&request],
         )
         .await?
     {
         if old.get::<_, Uuid>("source_id") != source
             || old.get::<_, i64>("policy_version") != version
+            || old.get::<_, Option<i16>>("sysroot_projection") != projection
             || !matches
         {
             return Err("sysroot request ID already belongs to a different approval".into());
@@ -224,12 +232,12 @@ pub async fn queue_sysroot(
     let queued = tx.execute(
         &format!("WITH {GIT_TIPS}
          INSERT INTO git_catalog.markdown_jobs
-            (job_id,source_id,policy_version,repository_id,generation_id,commit_oid,git_policy_version,state)
-         SELECT $1, tip.source_id,$3,tip.repository_id,tip.generation_id,tip.peeled_commit,tip.policy_version,'queued'
+            (job_id,source_id,policy_version,repository_id,generation_id,commit_oid,git_policy_version,state,sysroot_projection)
+         SELECT $1, tip.source_id,$3,tip.repository_id,tip.generation_id,tip.peeled_commit,tip.policy_version,'queued',$6
          FROM tips tip WHERE tip.source_id = $2 AND tip.object_format = 'sha1'
             AND encode(tip.target_oid, 'hex') = $4 AND ($5 OR (tip.target_type = 'tag'
                AND tip.canonical_identity IN ('https://github.com/rust-lang/rust','https://github.com/rust-lang/rust.git')))"),
-        &[&request, &source, &version, &review.tag_oid, &fixtures],
+        &[&request, &source, &version, &review.tag_oid, &fixtures, &projection],
     ).await?;
     if queued != 1 {
         return Err("approved sysroot Git generation is unavailable".into());
@@ -263,12 +271,17 @@ pub async fn status(client: &Client, source: RepositoryId, retry: bool) -> Resul
     Ok(client.query_opt(
         "SELECT jsonb_build_object('source_id',a.source_id,'policy_version',a.policy_version::text,
             'revoked',a.revoked,'next_due',a.next_due,
-            'jobs',coalesce((SELECT jsonb_agg(CASE WHEN j.sysroot_validation IS NULL
-                          THEN to_jsonb(j) - 'sysroot_validation' ELSE to_jsonb(j) END) FROM (
+            'jobs',coalesce((SELECT jsonb_agg(to_jsonb(j)
+                          - CASE WHEN j.sysroot_validation IS NULL THEN 'sysroot_validation' ELSE '' END
+                          - CASE WHEN j.sysroot_projection IS NULL THEN 'sysroot_projection' ELSE '' END) FROM (
                 SELECT job_id, state, attempts, reason, generation_id::text, due, lease_until,
                     CASE WHEN reason = 'sysroot_artifacts_verified'
-                         THEN build_identity -> 'sysroot_validation' END AS sysroot_validation
-                FROM git_catalog.markdown_jobs WHERE source_id = a.source_id
+                         THEN build_identity -> 'sysroot_validation' END AS sysroot_validation,
+                    (SELECT jsonb_build_object('snapshot_digest', r.snapshot_digest, 'receipt',r.receipt)
+                     FROM git_catalog.markdown_build_receipts r
+                     WHERE sysroot_projection IS NOT NULL AND (r.job_id, r.attempt) = (q.job_id, q.attempts))
+                    AS sysroot_projection
+                FROM git_catalog.markdown_jobs q WHERE source_id = a.source_id
                  ORDER BY CASE WHEN a.policy ? 'sysroot_review' THEN due END DESC,
                           job_id DESC LIMIT 10) j),'[]'))
          FROM git_catalog.markdown_approvals a WHERE a.source_id = $1",
@@ -474,6 +487,12 @@ fn read_job(row: Row) -> Result<Job> {
     if sysroot_review.is_some() != approval.input.sysroot_profile().is_some() {
         return Err("missing or unexpected sysroot review".into());
     }
+    let sysroot_projection: Option<i16> = row.get("sysroot_projection");
+    if sysroot_projection
+        .is_some_and(|version| version != sysroot::PROJECTION_VERSION || sysroot_review.is_none())
+    {
+        return Err("invalid sysroot projection version".into());
+    }
     let git = if let Some(repo) = row.get::<_, Option<Uuid>>("repository_id") {
         let format: ObjectFormat = row.get::<_, &str>("object_format").parse()?;
         Some(GitSnapshot {
@@ -494,6 +513,7 @@ fn read_job(row: Row) -> Result<Job> {
         build_key: row.get("build_key"),
         build_identity: row.get("build_identity"),
         lease_seconds: row.get("lease_seconds"),
+        sysroot_projection,
         github_docs_review: review.map(serde_json::from_value).transpose()?,
         sysroot_review: sysroot_review.map(serde_json::from_value).transpose()?,
         runner_fingerprint: row.get("runner_fingerprint"),
@@ -523,6 +543,7 @@ async fn recheck(tx: &Transaction<'_>, job: &Job) -> Result<bool> {
          WHERE j.job_id = $1 AND j.attempts = $2 AND j.state = 'running'
            AND j.lease_until > clock_timestamp()
            AND ($3::text IS NULL OR (j.build_key = $3 AND j.runner_fingerprint = $4))
+           AND j.sysroot_projection IS NOT DISTINCT FROM $5::smallint
            AND (j.generation_id, j.commit_oid, j.git_policy_version)
                IS NOT DISTINCT FROM (tip.generation_id, tip.peeled_commit, tip.policy_version)
          FOR UPDATE OF j"
@@ -534,6 +555,7 @@ async fn recheck(tx: &Transaction<'_>, job: &Job) -> Result<bool> {
                     .as_ref()
                     .filter(|_| job.sysroot_review.is_some()),
                 &job.runner_fingerprint,
+                &job.sysroot_projection,
             ],
         )
         .await?
@@ -576,6 +598,11 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
             docs,
             receipt,
         } => {
+            if job.sysroot_review.is_some() {
+                return Err(
+                    "sysroot requires a projection receipt and explicit publication mode".into(),
+                );
+            }
             publish(
                 &tx,
                 job,
@@ -588,9 +615,35 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
             .await?;
             ("succeeded", None, 0)
         }
+        Outcome::ProjectedSysroot {
+            artifact,
+            docs,
+            receipt,
+        } => {
+            if job.sysroot_projection != Some(sysroot::PROJECTION_VERSION)
+                || job.sysroot_review.is_none()
+                || job.build_key.is_none()
+                || job.runner_fingerprint.is_none()
+                || docs.is_empty()
+            {
+                return Err("sysroot publication requires an active bound projection".into());
+            }
+            publish(
+                &tx,
+                job,
+                source,
+                artifact,
+                Projected::Generated(docs),
+                None,
+                Some(receipt),
+            )
+            .await?;
+            ("succeeded", Some("sysroot_markdown_published"), 0)
+        }
         Outcome::Unchanged => ("succeeded", None, 0),
         Outcome::VerifiedSysroot(verified) => {
             if job.sysroot_review.is_none()
+                || job.sysroot_projection.is_some()
                 || job.build_key.is_none()
                 || job.runner_fingerprint.is_none()
             {
@@ -634,6 +687,11 @@ pub async fn finish(client: &mut Client, job: &Job, status: Outcome<'_>) -> Resu
 
 pub enum Outcome<'a> {
     VerifiedSysroot(&'a Value),
+    ProjectedSysroot {
+        artifact: &'a str,
+        docs: &'a [GeneratedDocument],
+        receipt: &'a Value,
+    },
     Publish {
         artifact: &'a str,
         docs: &'a [Document],
@@ -667,6 +725,56 @@ struct Projection<'a> {
     origins: Option<Value>,
 }
 
+#[derive(Debug)]
+pub enum PublicationError {
+    Quota,
+    Divergence,
+}
+
+impl PublicationError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Quota => "sysroot_projection_budget",
+            Self::Divergence => "sysroot_projection_nondeterministic",
+        }
+    }
+}
+
+impl std::fmt::Display for PublicationError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(self.reason())
+    }
+}
+impl std::error::Error for PublicationError {}
+
+fn sysroot_snapshot_digest(source: Uuid, job: &Job, docs: &[GeneratedDocument]) -> Result<String> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let git = job.git.as_ref().ok_or("missing sysroot generation")?;
+    let mut writer = HashWriter(Sha256::new());
+    writer.write_all(b"docs-mcp-sysroot-markdown-v1\0")?;
+    serde_json::to_writer(
+        &mut writer,
+        &(
+            source,
+            job.approval.policy_version,
+            git.generation,
+            git.commit.bytes(),
+            git.policy,
+        ),
+    )?;
+    serde_json::to_writer(&mut writer, docs)?;
+    Ok(digest_hex(&writer.0.finalize()))
+}
+
 async fn publish(
     tx: &Transaction<'_>,
     job: &Job,
@@ -688,6 +796,12 @@ async fn publish(
         (None, None, None, None)
     };
     let source_kind = job.approval.input.kind();
+    let sysroot = job.sysroot_projection.is_some();
+    let maximum = if sysroot {
+        SYSROOT_SNAPSHOT_BYTES
+    } else {
+        SNAPSHOT_BYTES
+    };
     let (snapshot, docs) = match docs {
         Projected::Legacy(docs) => {
             if docs
@@ -719,16 +833,20 @@ async fn publish(
             (snapshot, rows)
         }
         Projected::Generated(docs) => {
-            let snapshot = digest(&serde_json::to_vec(&json!([
-                "docs-mcp-generated-markdown-v1",
-                source_kind,
-                source,
-                job.approval.policy_version,
-                generation,
-                commit,
-                git_policy,
-                docs,
-            ]))?);
+            let snapshot = if sysroot {
+                sysroot_snapshot_digest(source, job, docs)?
+            } else {
+                digest(&serde_json::to_vec(&json!([
+                    "docs-mcp-generated-markdown-v1",
+                    source_kind,
+                    source,
+                    job.approval.policy_version,
+                    generation,
+                    commit,
+                    git_policy,
+                    docs,
+                ]))?)
+            };
             let rows = docs
                 .iter()
                 .map(|doc| -> Result<Projection<'_>> {
@@ -747,18 +865,23 @@ async fn publish(
             (snapshot, rows)
         }
     };
-    let mut byte_count = 0;
+    let mut byte_count = 0usize;
     for doc in &docs {
-        byte_count += doc.markdown.len()
+        let record = doc.markdown.len()
             + doc.path.len()
             + doc.source_path.len()
             + doc.item.len()
             + doc.kind.len()
             + 32;
         if let Some(origins) = &doc.origins {
-            byte_count += serde_json::to_vec(origins)?.len();
+            byte_count = byte_count
+                .checked_add(serde_json::to_vec(origins)?.len())
+                .ok_or("Markdown projection exceeds byte limit")?;
         }
-        if byte_count > SNAPSHOT_BYTES {
+        byte_count = byte_count
+            .checked_add(record)
+            .ok_or("Markdown projection exceeds byte limit")?;
+        if byte_count > maximum {
             return Err("Markdown projection exceeds byte limit".into());
         }
     }
@@ -767,6 +890,23 @@ async fn publish(
     }
     tx.query_one("SELECT pg_advisory_xact_lock(-4::bigint)", &[])
         .await?;
+    if sysroot
+        && tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM git_catalog.markdown_snapshots
+         WHERE source_id = $1 AND policy_version = $2 AND generation_id = $3 AND digest <> $4)",
+                &[
+                    &source,
+                    &job.approval.policy_version,
+                    &generation,
+                    &snapshot,
+                ],
+            )
+            .await?
+            .get::<_, bool>(0)
+    {
+        return Err(PublicationError::Divergence.into());
+    }
     let (count, existing): (i64, bool) = {
         let row = tx.query_one(
             "SELECT (coalesce(sum(byte_count),0) + (SELECT coalesce(sum(octet_length(receipt::text)),0)
@@ -780,7 +920,14 @@ async fn publish(
         .map(serde_json::to_vec)
         .transpose()?
         .map_or(0, |bytes| bytes.len() as i64);
-    if count + receipt_bytes + if existing { 0 } else { byte_count as i64 } > QUOTA {
+    if count
+        .checked_add(receipt_bytes)
+        .and_then(|bytes| bytes.checked_add(if existing { 0 } else { byte_count as i64 }))
+        .is_none_or(|bytes| bytes > QUOTA)
+    {
+        if sysroot {
+            return Err(PublicationError::Quota.into());
+        }
         return Err("Markdown storage quota exceeded".into());
     }
     if repo.is_none() {

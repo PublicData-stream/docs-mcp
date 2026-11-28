@@ -44,7 +44,17 @@ pub async fn documents(
     offset: i64,
     limit: i64,
     bodies: bool,
+    exact_path: Option<&str>,
 ) -> Result<Vec<Row>> {
+    if let Some(path) = exact_path {
+        return Ok(client.query(
+            &format!(
+                "SELECT path, source_path, item, kind, line, origins, CASE WHEN $5 THEN markdown END AS body
+                 FROM {DOCUMENTS} WHERE source_id = $1 AND digest = $2 AND path = $6 ORDER BY path OFFSET $3 LIMIT $4"
+            ),
+            &[&source, &digest, &offset, &limit, &bodies, &path],
+        ).await?);
+    }
     Ok(client
         .query(
             &format!(

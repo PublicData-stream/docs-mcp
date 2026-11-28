@@ -326,6 +326,12 @@ impl Explorer {
         if start >= request.sources.len() {
             return Err(Error::CursorInvalid);
         }
+        let exact_path = request
+            .path_glob
+            .as_ref()
+            .and_then(|glob| glob.decode(docs_mcp_core::path_glob::MAX_GLOB_BYTES).ok())
+            .filter(|path| !path.contains(&b'*') && !path.contains(&b'?'))
+            .and_then(|path| String::from_utf8(path).ok());
         let filters = Arc::new(Filters {
             source: request
                 .source_path_glob
@@ -500,6 +506,11 @@ impl Explorer {
                     after as i64,
                     limit + 1,
                     scan.search.is_some(),
+                    if matches!(source, MarkdownSource::RustSysrootRustdoc { .. }) {
+                        exact_path.as_deref()
+                    } else {
+                        None
+                    },
                 )
                 .await
                 .map_err(Error::from_storage)?;

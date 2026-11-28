@@ -17,8 +17,10 @@ docs-mcp-storage = { path = "../storage" }
 docs-mcp-git = { path = "../git" }
 hickory-resolver.workspace = true
 libc.workspace = true
+pulldown-cmark.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+rustdoc-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -48,6 +48,7 @@ pub async fn migrate(client: &mut Client) -> Result<()> {
             | [2, 3, 4, 5, 6, 7, 8]
             | [2, 3, 4, 5, 6, 7, 8, 9]
             | [2, 3, 4, 5, 6, 7, 8, 9, 10]
+            | [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     ) {
         return Err("unsupported Git catalog migration version".into());
     }
@@ -89,6 +90,13 @@ pub async fn migrate(client: &mut Client) -> Result<()> {
     if !versions.contains(&10) {
         transaction
             .batch_execute(include_str!("../../../migrations/0010_builders.sql"))
+            .await?;
+    }
+    if !versions.contains(&11) {
+        transaction
+            .batch_execute(include_str!(
+                "../../../migrations/0011_sysroot_projection.sql"
+            ))
             .await?;
     }
     transaction.commit().await?;

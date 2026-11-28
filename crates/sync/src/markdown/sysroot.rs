@@ -1,10 +1,10 @@
-//! Reviewed sysroot inputs and verification-only Rustdoc artifacts.
+//! Reviewed sysroot inputs and verified Rustdoc artifact handoff.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufReader, Read, Seek},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use docs_mcp_core::{
@@ -13,7 +13,7 @@ use docs_mcp_core::{
         Artifact, SYSROOT_BUNDLE_BYTES, SYSROOT_FORMAT, SYSROOT_MANIFEST_BYTES, SYSROOT_RELEASE,
     },
     git::{ObjectFormat, ObjectType, Oid},
-    markdown::{Approval, Input, clean_path, digest, valid_digest},
+    markdown::{Approval, GeneratedDocument, Input, clean_path, digest, valid_digest},
 };
 use docs_mcp_git::reader::{Batch, TreeMode};
 use docs_mcp_storage::publication::read_sysroot_export;
@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use super::{git, jobs::Job, registry};
+use super::{git, jobs::Job, registry, sysroot_projection};
+
+pub use sysroot_projection::Error as ProjectionError;
+pub const PROJECTION_VERSION: i16 = sysroot_projection::VERSION;
 
 pub const REVIEW_NAME: &str = "sysroot-review.json";
 pub const REVIEW_BYTES: usize = 32 * 1024 * 1024;
@@ -31,6 +34,7 @@ const RELEASE_TAG: &str = "cb66036c61403d002f3e093b9952d660eab7892c";
 const BACKTRACE_COMMIT: &str = "d902726a1dcdc1e1c66f73d1162181b5423c645b";
 const FILES: usize = 100_000;
 const SINGLE_FILE: usize = 8 * 1024 * 1024;
+const SOURCE_FACTS_BYTES: usize = 64 * 1024 * 1024;
 const REGULAR: u32 = 0o100644;
 const EXECUTABLE: u32 = 0o100755;
 const RUSTC: &str = "rustc 1.100.1 (20ddd0171 2026-11-25)";
@@ -212,10 +216,11 @@ impl Review {
         entries.get(index)
     }
 
-    fn origin(&self, filename: &str) -> Option<&str> {
+    pub(super) fn origin(&self, filename: &str) -> Option<&str> {
         let path = filename
             .strip_prefix("/work/run/workspace/")
             .unwrap_or(filename);
+        let path = path.strip_prefix("./").unwrap_or(path);
         let find = |path| {
             Self::get(&self.source_files, path)
                 .or_else(|| Self::get(&self.backtrace_files, path))
@@ -224,7 +229,7 @@ impl Review {
         if path.len() > 1024 {
             return None;
         }
-        if !path.contains("/../") {
+        if !path.contains("/../") && !path.contains("/./") {
             return find(path);
         }
         let mut parts = Vec::new();
@@ -254,6 +259,10 @@ impl Review {
                     .get(index)
                     .is_some_and(|entry| entry.path.starts_with(&prefix))
             })
+    }
+
+    pub(super) fn source_paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.source_files.iter().map(|file| file.path.clone())
     }
 }
 
@@ -494,9 +503,9 @@ struct Span<'a> {
     filename: std::borrow::Cow<'a, str>,
 }
 
-struct BoundedRead<'a> {
-    file: &'a mut File,
-    deadline: Instant,
+pub(super) struct BoundedRead<'a> {
+    pub(super) file: &'a mut File,
+    pub(super) deadline: Instant,
 }
 
 impl Read for BoundedRead<'_> {
@@ -607,7 +616,12 @@ impl<'de> serde::de::Visitor<'de> for Index<'_> {
     }
 }
 
-pub fn verify(job: &Job, descriptors: &[Artifact], mut files: Vec<File>) -> Result<Value> {
+pub fn verify(
+    job: &Job,
+    descriptors: &[Artifact],
+    files: &mut [File],
+    deadline: Instant,
+) -> Result<Value> {
     use serde::Deserializer as _;
     let review = job
         .sysroot_review
@@ -651,7 +665,6 @@ pub fn verify(job: &Job, descriptors: &[Artifact], mut files: Vec<File>) -> Resu
     {
         return Err("sysroot manifest differs from verified lease and artifacts".into());
     }
-    let deadline = Instant::now() + Duration::from_secs(240);
     let mut crates = Vec::with_capacity(3);
     for ((name, file), descriptor) in ["alloc", "core", "std"]
         .into_iter()
@@ -660,11 +673,11 @@ pub fn verify(job: &Job, descriptors: &[Artifact], mut files: Vec<File>) -> Resu
     {
         let header: Header =
             serde_json::from_reader(BufReader::new(BoundedRead { file, deadline }))?;
-        if header.format_version != SYSROOT_FORMAT
-            || header.includes_private
-            || header.target.triple != *target
-        {
-            return Err("unsupported sysroot format, target or visibility".into());
+        if header.format_version != SYSROOT_FORMAT {
+            return Err(ProjectionError::Format.into());
+        }
+        if header.includes_private || header.target.triple != *target {
+            return Err("wrong sysroot target or visibility".into());
         }
         file.rewind()?;
         let mut data =
@@ -675,6 +688,7 @@ pub fn verify(job: &Job, descriptors: &[Artifact], mut files: Vec<File>) -> Resu
             name,
         })?;
         data.end()?;
+        file.rewind()?;
         crates.push(json!({"crate":name,"bytes":descriptor.bytes,"sha256":descriptor.sha256,"mapped_spans":origins}));
     }
     Ok(json!({
@@ -682,6 +696,159 @@ pub fn verify(job: &Job, descriptors: &[Artifact], mut files: Vec<File>) -> Resu
         "rustc":manifest.rustc, "rustdoc":manifest.rustdoc, "cargo":manifest.cargo,
         "manifest_sha256":descriptors[0].sha256, "crates":crates,
     }))
+}
+
+fn doc_includes(review: &Review, path: &str, bytes: &[u8]) -> Vec<(usize, Option<String>)> {
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(number, line)| {
+            let attribute = line.trim_start();
+            if !attribute.starts_with('#')
+                || !attribute.contains("doc")
+                || !attribute.contains("include_str!")
+            {
+                return None;
+            }
+            let target = attribute
+                .split_once("include_str!")
+                .and_then(|(_, rest)| rest.trim_start().strip_prefix('('))
+                .and_then(|rest| rest.trim_start().strip_prefix('"'))
+                .and_then(|rest| rest.split_once('"').map(|(target, _)| target))
+                .filter(|target| !target.contains(['\\', ':']) && !target.starts_with('/'))
+                .and_then(|target| {
+                    let source_dir = path.rsplit_once('/')?.0;
+                    review
+                        .origin(&format!("{source_dir}/{target}"))
+                        .map(str::to_owned)
+                });
+            Some((number + 1, target))
+        })
+        .collect()
+}
+
+/// Validate source coordinates using the same immutable Git generation as the
+/// reviewed lease. This read has its own fence and completion rechecks the tip.
+pub async fn project(
+    client: &mut Client,
+    job: Job,
+    mut files: Vec<File>,
+    verified: Value,
+    deadline: Instant,
+    fixtures: bool,
+) -> (Job, Result<(Vec<GeneratedDocument>, Value)>) {
+    let projection = async {
+        let snapshot = job.git.as_ref().ok_or("missing sysroot Git generation")?;
+        let source = job.approval.source_id.clone();
+        let review = serde_json::to_vec(
+            job.sysroot_review
+                .as_ref()
+                .ok_or("missing sysroot review")?,
+        )?;
+        let approval = serde_json::to_vec(&job.approval)?;
+        let commit = snapshot.commit;
+        read_sysroot_export(
+            client,
+            snapshot.repository,
+            snapshot.generation,
+            move |generation, reader| {
+                let review: Review = serde_json::from_slice(&review)?;
+                let approval: Approval = serde_json::from_slice(&approval)?;
+                let policy = &generation
+                    .exploration
+                    .as_ref()
+                    .ok_or("missing sysroot Git approval")?
+                    .policy;
+                let mut trees = Trees::new();
+                let mut sources = BTreeMap::new();
+                let mut fact_bytes = 0usize;
+                let root =
+                    reader.with_batch(|batch| -> Result<_> { Ok(batch.commit(commit)?.tree) })?;
+                let mut entries = review
+                    .source_files
+                    .iter()
+                    .filter(|entry| {
+                        entry.path.starts_with("library/") && entry.path.ends_with(".rs")
+                    })
+                    .peekable();
+                while entries.peek().is_some() {
+                    reader.with_batch(|batch| -> Result<()> {
+                        let mut read = 0usize;
+                        for entry in entries.by_ref().take(1024) {
+                            if Instant::now() >= deadline {
+                                return Err(ProjectionError::Budget.into());
+                            }
+                            let (mode, oid) = lookup(batch, &mut trees, root, &entry.path)?;
+                            if !policy.scope.allows_leaf_path(entry.path.as_bytes())
+                                || !matches!(mode, TreeMode::Executable | TreeMode::Regular)
+                                || oid.to_string() != entry.oid
+                                || batch.info(oid)?.is_none_or(|info| info.size != entry.bytes)
+                            {
+                                return Err(
+                                    "sysroot provenance differs from approved Git entry".into()
+                                );
+                            }
+                            let bytes = batch.contents(oid, ObjectType::Blob)?;
+                            read += bytes.len();
+                            let lines = bytes.iter().filter(|&&byte| byte == b'\n').count() + 1;
+                            let includes = doc_includes(&review, &entry.path, &bytes);
+                            let facts = 128
+                                + entry.path.len()
+                                + lines * size_of::<u32>()
+                                + includes
+                                    .iter()
+                                    .map(|(_, path)| 64 + path.as_ref().map_or(0, String::len))
+                                    .sum::<usize>();
+                            fact_bytes = fact_bytes
+                                .checked_add(facts)
+                                .ok_or(ProjectionError::Budget)?;
+                            if fact_bytes > SOURCE_FACTS_BYTES {
+                                return Err(ProjectionError::Budget.into());
+                            }
+                            sources.insert(
+                                entry.path.clone(),
+                                sysroot_projection::SourceFile {
+                                    columns: bytes
+                                        .split(|&byte| byte == b'\n')
+                                        .map(|line| line.len() as u32)
+                                        .collect(),
+                                    doc_includes: includes,
+                                },
+                            );
+                            if read >= 32 * 1024 * 1024 {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                let (documents, coverage) = sysroot_projection::project(
+                    &mut files[1..],
+                    &review,
+                    &sources,
+                    &approval,
+                    deadline,
+                    fixtures,
+                )?;
+                Ok((
+                    documents,
+                    json!({
+                        "version": PROJECTION_VERSION,
+                        "source_id": source,
+                        "api_scope": "public_std",
+                        "coverage": coverage,
+                        "artifacts": verified,
+                    }),
+                ))
+            },
+        )
+        .await
+    }
+    .await;
+    (job, projection)
 }
 
 #[cfg(test)]
