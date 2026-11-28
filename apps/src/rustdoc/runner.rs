@@ -114,6 +114,7 @@ fn authorization(fixtures: bool) -> Result<BTreeMap<String, Profile>> {
         entry.profile.validate()?;
         if !valid_digest(&entry.certificate_sha256)
             || (entry.profile.builder != Builder::GitRustdoc
+                && !entry.profile.github_docs()
                 && (!fixtures || entry.profile.implementation != "synthetic-1"))
             || profiles
                 .insert(entry.certificate_sha256, entry.profile)
@@ -271,7 +272,7 @@ async fn lease(
 ) -> Result<()> {
     let job = {
         let _permit = leasing.lock().await;
-        jobs::claim(client, profile.builder.kind(), Some(fingerprint)).await?
+        jobs::claim(client, profile.builder.kind(), Some((fingerprint, profile))).await?
     };
     let Some(job) = job else {
         return respond(stream, json!({"status":"idle"}), None).await;
@@ -322,7 +323,7 @@ async fn lease(
         json!({
             "status":"job", "version": PROTOCOL, "job_id":job.id, "attempt":job.attempt,
             "build_key":key, "identity":identity, "package_path":bundle.package_path,
-            "body_bytes":bundle.bytes, "execution_seconds":remaining.min(1050),
+            "body_bytes":bundle.bytes, "execution_seconds":remaining.min(profile.execution_seconds()),
             "expected_artifacts":profile.artifacts(),
         }),
         Some((bundle.archive, bundle.bytes)),

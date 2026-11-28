@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
             return Err("Rustdoc acquisition requires the Sync scheduler".into());
         }
     }
-    if let [command, selector, value] = args.as_slice()
+    if let [command, selector, value, rest @ ..] = args.as_slice()
         && matches!(
             (command.as_str(), selector.as_str()),
             ("--register-markdown-source", "--approval-file")
@@ -95,6 +95,13 @@ async fn main() -> Result<()> {
                 )
         )
     {
+        let manifest = match (command.as_str(), rest) {
+            (_, []) => None,
+            ("--register-markdown-source", [flag, path]) if flag == "--manifest-file" => {
+                Some(std::path::Path::new(path))
+            }
+            _ => return Err("invalid Markdown source arguments".into()),
+        };
         let operator = matches!(
             command.as_str(),
             "--register-markdown-source" | "--revoke-markdown-source"
@@ -107,7 +114,13 @@ async fn main() -> Result<()> {
         .await?;
         let result = match command.as_str() {
             "--register-markdown-source" => {
-                markdown::register(&client, std::path::Path::new(value)).await
+                markdown::register(
+                    &client,
+                    std::path::Path::new(value),
+                    manifest,
+                    control::fixture()?.is_some(),
+                )
+                .await
             }
             "--revoke-markdown-source" => markdown::revoke(&client, value.parse()?).await,
             _ => {

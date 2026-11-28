@@ -67,6 +67,56 @@ def container(name, image, uid, command, mounts, memory="256Mi", cpu="1", env=No
     return spec
 
 
+def github_docs_fixture(repository, commit):
+    source_id = "6af1dcca-d68b-483d-90f2-f3210df61748"
+    digest = "b" * 64
+    reference = "refs/heads/approved/glob"
+    version = f"git-{commit}"
+    primary = "content/get-started/minikube.md"
+    contributor = "data/reusables/minikube.md"
+    path = f"github-docs/en/free-pro-team/{version}/get-started/minikube.md"
+    notice = "Reviewed synthetic GitHub Docs for Minikube"
+    body = "Synthetic GitHub Docs article"
+    input_spec = {"kind": "github_docs", "repository_id": repository, "reference": reference,
+                  "commit_oid": commit, "locale": "en", "product": "free-pro-team", "version": version,
+                  "page_families": ["get-started-articles"], "approved_generation": 0,
+                  "profile_sha256": "c" * 64, "review_sha256": "d" * 64}
+    approval = json.dumps({"source_id": source_id, "policy_version": 1, "input": input_spec,
+                          "notice": notice, "search": True, "reviewer": "Fixture", "license_evidence": "Fixture",
+                          "grants": [{"source_path_glob": origin, "path_glob": path}
+                                     for origin in (primary, contributor)]})
+    origins = json.dumps([{"kind": "repository", "path": primary, "line": 1},
+                          {"kind": "repository", "path": contributor, "line": None}])
+    # The matching Git generation becomes visible when the reconciliation probe publishes it.
+    seed = f"""
+        INSERT INTO git_catalog.markdown_approvals (source_id,policy_version,repository_id,ref_name,policy)
+        VALUES ('{source_id}',1,'{repository}',convert_to('{reference}','UTF8'),'{approval}');
+        INSERT INTO git_catalog.markdown_snapshots (source_id,digest,artifact_digest,policy_version,repository_id,
+            generation_id,commit_oid,git_policy_version,byte_count,source_kind)
+        VALUES ('{source_id}','{digest}','{digest}',1,'{repository}',0,decode('{commit}','hex'),1,512,'github_docs');
+        INSERT INTO git_catalog.markdown_documents (source_id,digest,path,source_path,item,kind,line,markdown,
+            source_kind,origins)
+        VALUES ('{source_id}','{digest}','{path}','{primary}','Fixture','article',1,
+            convert_to('# Fixture' || chr(10) || chr(10) || '{body}','UTF8'),'github_docs','{origins}');
+    """
+    selector = {"kind": "github_docs", "source_id": source_id, "snapshot_digest": digest,
+                "context": {"repository_id": repository, "generation_id": "0",
+                            "object_format": "sha256", "commit_oid": commit}}
+    document = {"source": selector, "path": {"encoding": "utf8", "value": path}}
+    probes = [
+        ("markdown.sources", {}, source_id, False),
+        ("markdown.sources", {}, "get-started-articles", False),
+        ("markdown.find", {"sources": [selector]}, path, False),
+        ("markdown.read", {"document": document}, body, False),
+        ("markdown.read", {"document": document}, notice, False),
+        ("markdown.read", {"document": document}, contributor, False),
+        ("markdown.read", {"document": document}, '"language":"en"', False),
+        ("markdown.read", {"document": document}, "https://docs.github.com/en/get-started/minikube", False),
+        ("markdown.search", {"sources": [selector], "pattern": body}, '"returned_count":1', False),
+    ]
+    return seed, probes
+
+
 def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire=False, markdown_catalog=False):
     fixture = root / "fixture"
     if wire:
@@ -168,6 +218,13 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
             container("markdown-migrate", sync, 10004, ["docs-mcp-sync", "--migrate"],
                 [mount("migration-auth", "/run/secrets", True)], env=db_client),
         ])
+        github_seed, github_probes = github_docs_fixture(
+            REPOS["sha256"][0], json.loads((fixture / "sha256-oracle.json").read_text())["glob"]["head"])
+        objects[-1]["data"]["github-docs-seed.sql"] = github_seed
+        init.append(container("github-docs-seed", postgres, 70, ["/bin/sh", "-ec",
+            'PGPASSWORD="$(cat /run/secrets/admin-password)" psql -X -v ON_ERROR_STOP=1 '
+            '-h 127.0.0.1 -U postgres -d gh_docs -f /fixtures/github-docs-seed.sql'],
+            [mount("postgres-auth", "/run/secrets", True), mount("configuration", "/fixtures", True)]))
 
     commands = ["docs-mcp-phase2-fixture --confinement-probe", *[
         f"docs-mcp-phase2-fixture {repo} 127.0.0.1:8443 /run/secrets/upstream-ca.crt"
@@ -237,6 +294,8 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
                     ("markdown.search", {"sources": [selector], "pattern": data}, '"returned_count":1', False),
                 ]))
                 serve_command.append("echo 'Migrated schema 9 Markdown served from schema 10'")
+                serve_command.extend(tool_probes(github_probes))
+                serve_command.append("echo 'Generated GitHub Docs catalog served with provenance and attribution'")
             serve_env.update(MCP_BIND="127.0.0.1:8080", MCP_HOST="127.0.0.1:8080",
                              MCP_ORIGIN="http://127.0.0.1:8080", HEALTH_BIND="127.0.0.1:8081")
             serve_command[0:0] = [
@@ -368,6 +427,8 @@ def smoke(args, serve=None, *, explore=False, wire=False, control=None, extra_lo
         if wait.returncode:
             execute([*scope, "describe", "pod", "-l", "job-name=private-fetch"], check=False)
             diagnostic = ("unpack", "postgres", "upstream", "registration")
+            if getattr(args, "markdown_catalog", False):
+                diagnostic += ("markdown-seed", "markdown-migrate", "github-docs-seed")
             if control:
                 diagnostic += ("schedule", "serve", "sync", "feed")
             for name in (*diagnostic, *extra_logs):

@@ -1,9 +1,10 @@
-//! Durable admission and atomic publication for both Rustdoc inputs.
+//! Durable admission and atomic publication for generated Markdown.
 
 use std::{path::Path, time::Duration};
 
 use docs_mcp_core::{
     Result,
+    builder::Profile,
     git::{ObjectFormat, Oid, RepositoryId},
     markdown::{Approval, DOCUMENTS, Document, GeneratedDocument, SNAPSHOT_BYTES, digest},
 };
@@ -12,6 +13,8 @@ use docs_mcp_storage::publication::filesystem_fence;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
+
+use super::github_docs::{REVIEW_BYTES, Review};
 
 const LEASE_SECONDS: i32 = 1800;
 const RETRIES: i32 = 3;
@@ -26,6 +29,7 @@ pub struct Job {
     pub build_key: Option<String>,
     pub build_identity: Option<Value>,
     pub lease_seconds: i32,
+    pub(super) github_docs_review: Option<Review>,
 }
 
 pub struct GitSnapshot {
@@ -35,7 +39,12 @@ pub struct GitSnapshot {
     pub policy: i64,
 }
 
-pub async fn register(client: &Client, path: &Path) -> Result<()> {
+pub async fn register(
+    client: &Client,
+    path: &Path,
+    manifest: Option<&Path>,
+    fixtures: bool,
+) -> Result<()> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -44,14 +53,38 @@ pub async fn register(client: &Client, path: &Path) -> Result<()> {
     if bytes.len() > 128 * 1024 {
         return Err("Markdown approval exceeds byte limit".into());
     }
-    let approval: Approval = serde_json::from_slice(&bytes)?;
+    let mut approval: Approval = serde_json::from_slice(&bytes)?;
     approval.validate()?;
-    if matches!(
-        approval.input.kind(),
-        "github_docs" | "rust_sysroot_rustdoc"
-    ) {
-        return Err("Markdown builder registration is disabled".into());
-    }
+    let review = match (approval.input.kind(), manifest) {
+        ("github_docs", Some(path)) => {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(REVIEW_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > REVIEW_BYTES {
+                return Err("GitHub Docs review manifest exceeds byte limit".into());
+            }
+            let review: Review = serde_json::from_slice(&bytes)?;
+            review.validate(&approval, fixtures)?;
+            let (_, _, commit) = approval
+                .input
+                .git_coordinates()
+                .ok_or("missing GitHub Docs revision")?;
+            let commit = commit.ok_or("missing GitHub Docs commit")?;
+            approval.notice = format!(
+                "GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source revision {commit}. Rendered and adapted to Markdown. {}",
+                approval.notice
+            );
+            approval.validate()?;
+            Some(review)
+        }
+        ("github_docs", None) => return Err("GitHub Docs requires --manifest-file".into()),
+        ("rust_sysroot_rustdoc", _) => {
+            return Err("Markdown builder registration is disabled".into());
+        }
+        (_, Some(_)) => return Err("--manifest-file requires a GitHub Docs approval".into()),
+        _ => None,
+    };
     let (repository, reference) = match approval.input.git_coordinates() {
         Some((repository, reference, _)) => (
             Some(repository.parse::<RepositoryId>()?.uuid()),
@@ -60,7 +93,10 @@ pub async fn register(client: &Client, path: &Path) -> Result<()> {
         None => (None, None),
     };
     let source = approval.source_id.parse::<RepositoryId>()?.uuid();
-    let policy = serde_json::to_value(&approval)?;
+    let mut policy = serde_json::to_value(&approval)?;
+    if let Some(review) = review {
+        policy["github_docs_review"] = serde_json::to_value(review)?;
+    }
     if client
         .execute(
             "INSERT INTO git_catalog.markdown_approvals AS a
@@ -142,6 +178,8 @@ const GIT_TIPS: &str = "
           AND f.peeled_commit IS NOT NULL
           AND (a.policy #>> '{input,commit_oid}' IS NULL OR
                a.policy #>> '{input,commit_oid}' = encode(f.peeled_commit, 'hex'))
+          AND (a.policy #>> '{input,approved_generation}' IS NULL OR
+               a.policy #>> '{input,approved_generation}' = g.generation_id::text)
     )";
 
 /// Tick under the existing scheduler owner's connection.
@@ -168,7 +206,8 @@ pub async fn schedule(client: &Client, fixtures: bool) -> Result<()> {
             tip.peeled_commit, tip.policy_version AS git_policy
          FROM git_catalog.markdown_approvals a LEFT JOIN tips tip USING (source_id)
          WHERE NOT a.revoked AND a.next_due <= clock_timestamp()
-            AND (a.policy #>> '{{input,kind}}' IN ('git_rustdoc','docsrs_rustdoc') OR $1)
+            AND (a.policy #>> '{{input,kind}}' IN ('git_rustdoc','docsrs_rustdoc') OR $1
+                 OR (a.policy #>> '{{input,kind}}' = 'github_docs' AND a.policy ? 'github_docs_review'))
             AND (a.repository_id IS NULL OR tip.generation_id IS NOT NULL)
             AND NOT EXISTS (SELECT FROM git_catalog.markdown_jobs j WHERE j.source_id = a.source_id
             AND (j.state IN ('queued','running') OR
@@ -200,7 +239,21 @@ pub async fn schedule(client: &Client, fixtures: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn claim(client: &Client, kind: &str, runner: Option<&str>) -> Result<Option<Job>> {
+pub async fn claim(
+    client: &Client,
+    kind: &str,
+    runner: Option<(&str, &Profile)>,
+) -> Result<Option<Job>> {
+    let fingerprint = runner.map(|(fingerprint, _)| fingerprint);
+    let profile = runner
+        .map(|(_, profile)| profile)
+        .filter(|profile| profile.github_docs());
+    let profile_sha256 = profile.map(Profile::fingerprint).transpose()?;
+    let lease = if profile.is_some() {
+        2700
+    } else {
+        LEASE_SECONDS
+    };
     let row = client
         .query_opt(
             &format!(
@@ -210,6 +263,7 @@ pub async fn claim(client: &Client, kind: &str, runner: Option<&str>) -> Result<
              LEFT JOIN tips tip USING (source_id)
              WHERE j.state = 'queued' AND j.due <= clock_timestamp() AND NOT a.revoked
                 AND a.policy #>> '{{input,kind}}' = $1
+                AND (a.policy #>> '{{input,profile_sha256}}') IS NOT DISTINCT FROM $4::text
                 AND ($3::text IS NULL OR NOT EXISTS (
                     SELECT FROM git_catalog.markdown_jobs active
                     WHERE active.runner_fingerprint IS NOT NULL AND active.state = 'running'
@@ -232,7 +286,7 @@ pub async fn claim(client: &Client, kind: &str, runner: Option<&str>) -> Result<
          FROM claimed j JOIN git_catalog.markdown_approvals a USING (source_id, policy_version)
          LEFT JOIN tips tip USING (source_id)"
             ),
-            &[&kind, &LEASE_SECONDS, &runner],
+            &[&kind, &lease, &fingerprint, &profile_sha256],
         )
         .await?;
     row.map(read_job).transpose()
@@ -286,8 +340,16 @@ pub async fn bind_build(
 }
 
 fn read_job(row: Row) -> Result<Job> {
-    let approval: Approval = serde_json::from_value(row.get("policy"))?;
+    let mut policy: Value = row.get("policy");
+    let review = policy
+        .as_object_mut()
+        .ok_or("invalid Markdown approval")?
+        .remove("github_docs_review");
+    let approval: Approval = serde_json::from_value(policy)?;
     approval.validate()?;
+    if review.is_some() != approval.input.github_docs_profile().is_some() {
+        return Err("missing or unexpected GitHub Docs review".into());
+    }
     let git = if let Some(repo) = row.get::<_, Option<Uuid>>("repository_id") {
         let format: ObjectFormat = row.get::<_, &str>("object_format").parse()?;
         Some(GitSnapshot {
@@ -308,6 +370,7 @@ fn read_job(row: Row) -> Result<Job> {
         build_key: row.get("build_key"),
         build_identity: row.get("build_identity"),
         lease_seconds: row.get("lease_seconds"),
+        github_docs_review: review.map(serde_json::from_value).transpose()?,
     })
 }
 

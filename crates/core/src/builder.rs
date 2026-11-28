@@ -13,6 +13,9 @@ pub const BUNDLE_BYTES: usize = 256 * 1024 * 1024;
 pub const CARGO_TARGET: &str = "x86_64-unknown-linux-gnu";
 pub const CARGO_TOOLCHAIN: &str = "nightly-2026-11-25";
 pub const DOCS_RS_REVISION: &str = "f2201305fdb6da6a980bbe4ff5176d14e5030bc4";
+pub const GITHUB_DOCS_REVISION: &str = "6dd875c27b0a1262bb71679e979059c80ff8de72";
+pub const GITHUB_DOCS_IMPLEMENTATION: &str = "github-docs-1";
+pub const GITHUB_DOCS_TOOLCHAIN: &str = "node-26_13_1-npm-11_20_0";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +56,20 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn github_docs(&self) -> bool {
+        self.builder == Builder::GithubDocs
+            && self.implementation == GITHUB_DOCS_IMPLEMENTATION
+            && self.toolchain == GITHUB_DOCS_TOOLCHAIN
+    }
+
+    pub fn fingerprint(&self) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(self)?))
+    }
+
+    pub fn execution_seconds(&self) -> i32 {
+        if self.github_docs() { 1800 } else { 1050 }
+    }
+
     pub fn artifacts(&self) -> &'static [(&'static str, usize)] {
         match self.builder {
             Builder::GitRustdoc => &[("rustdoc.json", crate::markdown::JSON_BYTES)],
@@ -74,6 +91,9 @@ impl Profile {
             || !crate::markdown::slug(&self.toolchain)
             || (self.builder == Builder::GitRustdoc
                 && (self.toolchain != CARGO_TOOLCHAIN || self.implementation != DOCS_RS_REVISION))
+            || (self.builder == Builder::GithubDocs
+                && self.implementation != "synthetic-1"
+                && !self.github_docs())
         {
             return Err("invalid documentation builder profile".into());
         }

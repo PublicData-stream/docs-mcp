@@ -1,4 +1,4 @@
-//! Background Rustdoc acquisition owned by the Sync scheduler.
+//! Background documentation acquisition owned by the Sync scheduler.
 
 use std::{future::pending, sync::Arc, time::Duration};
 

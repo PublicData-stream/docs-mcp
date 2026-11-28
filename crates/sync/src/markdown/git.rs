@@ -23,6 +23,7 @@ use tokio_postgres::Client;
 
 use super::{
     convert,
+    github_docs::REVIEW_NAME,
     jobs::{self, Job, Outcome},
     registry,
 };
@@ -49,15 +50,25 @@ pub async fn bundle(
     job: &Job,
     fixture: Option<&crate::upstream::Fixture>,
 ) -> Result<Bundle> {
-    let mut workspace = export(client, job, true).await?;
-    let mut archive = workspace.archive.take().ok_or("missing input archive")?;
-    if matches!(job.approval.input, Input::GitRustdoc { .. }) {
-        tokio::time::timeout(
-            Duration::from_secs(540),
-            registry::prefetch(&mut archive, &workspace.lock, fixture),
-        )
-        .await??;
-    }
+    let mut archive = if job.github_docs_review.is_some() {
+        github_docs_archive(client, job, fixture.is_some()).await?
+    } else {
+        let mut workspace = export(client, job, true).await?;
+        let mut archive = workspace.archive.take().ok_or("missing input archive")?;
+        if matches!(job.approval.input, Input::GitRustdoc { .. }) {
+            tokio::time::timeout(
+                Duration::from_secs(540),
+                registry::prefetch(&mut archive, &workspace.lock, fixture),
+            )
+            .await??;
+        }
+        return seal(archive, workspace.package_path).await;
+    };
+    archive.finish()?;
+    seal(archive, String::new()).await
+}
+
+async fn seal(archive: tar::Builder<File>, package_path: String) -> Result<Bundle> {
     let mut archive = archive.into_inner()?;
     let bytes = usize::try_from(archive.metadata()?.len())?;
     if !(1..=BUNDLE_BYTES).contains(&bytes) {
@@ -79,7 +90,7 @@ pub async fn bundle(
     })
     .await??;
     Ok(Bundle {
-        package_path: workspace.package_path,
+        package_path,
         archive: sha256.0,
         bytes,
         sha256: sha256.1,
@@ -109,6 +120,29 @@ pub async fn complete(
     raw: Vec<u8>,
     receipt: &Value,
 ) -> Result<bool> {
+    if let Some(review) = &job.github_docs_review {
+        let (artifact, documents) = tokio::task::spawn_blocking({
+            // The lease and completion reload the same immutable manifest from the catalog.
+            let value = serde_json::to_vec(review)?;
+            let policy = serde_json::to_vec(&job.approval)?;
+            move || -> Result<_> {
+                let review: super::github_docs::Review = serde_json::from_slice(&value)?;
+                let approval = serde_json::from_slice(&policy)?;
+                Ok((digest(&raw), review.project(&approval, &raw)?))
+            }
+        })
+        .await??;
+        return jobs::finish(
+            client,
+            job,
+            Outcome::Generated {
+                artifact: &artifact,
+                docs: &documents,
+                receipt,
+            },
+        )
+        .await;
+    }
     let workspace = export(client, job, false).await?;
     if !matches!(job.approval.input, Input::GitRustdoc { .. }) {
         let documents: Vec<GeneratedDocument> = serde_json::from_slice(&raw)?;
@@ -166,6 +200,112 @@ pub async fn complete(
             docs: &docs,
             etag: None,
             receipt: Some(receipt),
+        },
+    )
+    .await
+}
+
+async fn github_docs_archive(
+    client: &mut Client,
+    job: &Job,
+    fixtures: bool,
+) -> Result<tar::Builder<File>> {
+    use docs_mcp_storage::publication::read_exploration;
+    use std::collections::BTreeMap;
+    let review = job
+        .github_docs_review
+        .as_ref()
+        .ok_or("GitHub Docs review unavailable")?;
+    review.validate(&job.approval, fixtures)?;
+    let manifest = serde_json::to_vec(review)?;
+    let (_, reference, _) = job
+        .approval
+        .input
+        .git_coordinates()
+        .ok_or("missing GitHub Docs ref")?;
+    let reference = reference.as_bytes().to_vec();
+    let git = job
+        .git
+        .as_ref()
+        .ok_or("missing GitHub Docs Git generation")?;
+    let commit = git.commit;
+    let policy = git.policy;
+    let mut archive = tar::Builder::new(spool()?);
+    read_exploration(
+        client,
+        git.repository,
+        Some(git.generation),
+        move |generation, reader| {
+            let metadata = generation
+                .exploration
+                .as_ref()
+                .ok_or("missing Git approval")?;
+            if metadata.policy_version != policy
+                || (!fixtures
+                    && !matches!(
+                        metadata.identity.as_str(),
+                        "https://github.com/github/docs" | "https://github.com/github/docs.git"
+                    ))
+                || generation.format != commit.format()
+                || !generation.refs.iter().any(|entry| {
+                    entry.name.bytes() == reference && entry.peeled_commit == Some(commit)
+                })
+            {
+                return Err("GitHub Docs approved ref, origin or generation changed".into());
+            }
+            let review: super::github_docs::Review = serde_json::from_slice(&manifest)?;
+            let lines = review.source_lines();
+            registry::append(&mut archive, REVIEW_NAME, &manifest, false)?;
+            reader.with_batch(|batch| -> Result<_> {
+                let root = batch.commit(commit)?.tree;
+                let mut trees = BTreeMap::new();
+                let mut size = 0;
+                for entry in &review.files {
+                    let mut current = root;
+                    let mut names = entry.path.split('/').peekable();
+                    while let Some(name) = names.next() {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            trees.entry(current)
+                        {
+                            slot.insert(
+                                batch
+                                    .tree(current)?
+                                    .into_iter()
+                                    .map(|file| (file.name, (file.oid, file.mode)))
+                                    .collect::<BTreeMap<_, _>>(),
+                            );
+                        }
+                        let (oid, mode) = trees[&current]
+                            .get(name.as_bytes())
+                            .ok_or("reviewed GitHub Docs path is absent")?;
+                        if names.peek().is_some() {
+                            if *mode != TreeMode::Directory {
+                                return Err("invalid GitHub Docs input directory".into());
+                            }
+                            current = *oid;
+                            continue;
+                        }
+                        if *mode != TreeMode::Regular || oid.to_string() != entry.oid {
+                            return Err("GitHub Docs file differs from the reviewed blob".into());
+                        }
+                        let bytes = bounded_blob(batch, *oid, &mut size)?;
+                        if let Some(line) = lines.get(entry.path.as_str())
+                            && std::str::from_utf8(&bytes)?.lines().count() < *line as usize
+                        {
+                            return Err(
+                                "GitHub Docs origin line is outside the reviewed blob".into()
+                            );
+                        }
+                        registry::append(
+                            &mut archive,
+                            &format!("workspace/{}", entry.path),
+                            &bytes,
+                            false,
+                        )?;
+                    }
+                }
+                Ok(archive)
+            })
         },
     )
     .await

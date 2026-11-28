@@ -709,8 +709,8 @@ fn git_document(
 }
 
 fn stored_document(source: &MarkdownSource, row: &Row, notice: &str) -> Result<Value, Error> {
-    let path =
-        BytePath::encode(row.get::<_, &str>("path").as_bytes()).map_err(|_| Error::Internal)?;
+    let stored_path: &str = row.get("path");
+    let path = BytePath::encode(stored_path.as_bytes()).map_err(|_| Error::Internal)?;
     let origin = BytePath::encode(row.get::<_, &str>("source_path").as_bytes())
         .map_err(|_| Error::Internal)?;
     let mut document = json!({"document":MarkdownDocument { source:source.clone(), path },
@@ -718,6 +718,17 @@ fn stored_document(source: &MarkdownSource, row: &Row, notice: &str) -> Result<V
         "kind":row.get::<_, &str>("kind"), "source_line":row.get::<_, Option<i64>>("line")});
     if let Some(origins) = row.get::<_, Option<Value>>("origins") {
         document["origins"] = origins;
+    }
+    if let MarkdownSource::GithubDocs { context, .. } = source
+        && let Some(article) = stored_path
+            .strip_prefix(&format!(
+                "github-docs/en/free-pro-team/git-{}/",
+                context.commit_oid
+            ))
+            .and_then(|path| path.strip_suffix(".md"))
+    {
+        document["canonical_url"] = json!(format!("https://docs.github.com/en/{article}"));
+        document["language"] = json!("en");
     }
     Ok(document)
 }

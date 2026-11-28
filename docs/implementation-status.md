@@ -1391,3 +1391,51 @@ production GitHub Docs or sysroot builders requires their real adapters,
 approved exact source revisions, dependency and provenance manifests,
 coverage checks and measured resource profiles. See the
 [builder decision](decisions/0006-documentation-builders.md).
+
+## Offline GitHub Docs builder
+
+Work-package Phase 2 covers English Free, Pro, and Team Get started articles
+from `github/docs` revision `6dd875c27b0a1262bb71679e979059c80ff8de72`.
+The builder uses Node 26.13.1 and npm 11.20.0. The reviewed scope excludes
+navigation, landing pages, aliases, and generated references. See the
+[approval and runner procedure](markdown.md#approve-github-docs-articles).
+
+- **Passed** the locked offline Rust gate, seven Python builder tests,
+  three Markdown adapter tests, the pinned TypeScript check, the
+  tracked documentation link check, and diff checks. The upstream
+  article suite passed 314 tests across 41 files in an offline non-root
+  container. The full suite used the pinned application and fixture inputs
+  with a loopback Next development server.
+- **Passed** the Restricted Phase 5 Minikube catalog smoke with
+  Minikube 1.39.0, Kubernetes 1.37.0, rootless Docker, and containerd 2.3.4.
+  The probe migrated the schema 9 fixture to schema 10 and exercised
+  existing SHA-1 and SHA-256 Git reads and the new GitHub Docs discovery,
+  find, read, and search paths, including canonical URL, language,
+  attribution, and contributing origins. The test deleted its profile.
+
+- **Passed** the isolated public-content smoke with the digest-pinned builder
+  image `sha256:27f6cb1541a51ac30d08053be629c6420312f74529c2bbf0bdfc3891be35c8a3`.
+  It exported 7,611 pinned Git blobs, rendered 102 articles, and classified
+  45 aliases, 3 landings, and 15 navigation routes. The 913,883-byte artifact
+  SHA-256 was `d13dbb1fc00d3cef037ff409411dac3d600b7419a4c2eeeb5dbea829f5303a36`.
+  The smoke ran on native Linux amd64 with rootful Docker 29.10.1, cgroup v2
+  with systemd, and AppArmor. The cgroup recorded 6.77 CPU seconds and
+  694.4 MiB peak memory. Temporary and output storage used about 0.7 MiB and
+  1.9 MiB respectively. Export and execution took 16.7 seconds end to end.
+  The smoke ran offline and kept its reviewed output outside the catalog.
+
+- **Passed** the native rootful Compose builder probe against the same
+  GitHub Docs image using `scripts/rustdoc/integration.py` with both pinned
+  workload images. Two fresh GitHub Docs jobs emitted the same artifact
+  SHA-256 `1b43cd532ec6a93f2ab57144e4532077030e23751fcf45782aac5061ae9dba46`.
+  The probe verified the 24 GiB scratch limit, escalation denial, watchdog,
+  exact mTLS profile selection, paired grants, rejected incomplete and
+  revoked completions, UTF-8 readback, and discovery, search, and attribution.
+  The Cargo builder, hosted Rustdoc, generated fixture profiles, and
+  independent schema 10 restore also passed.
+
+The fixture role images were built from the Phase 2 changes on `c5d250f`.
+The Compose projects, builder containers and slots, local test image tags,
+SDK fixture, and disposable Minikube profile were removed. Sanitized logs
+remain under `/tmp`. This evidence covers the native amd64 rootful builder and
+the separate Restricted Minikube read path.

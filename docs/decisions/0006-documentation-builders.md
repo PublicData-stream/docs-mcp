@@ -45,14 +45,16 @@ inodes bound disk use. The cgroup and timeout checks cover each fresh
 container and the slot watchdog covers supervisor loss. See the
 [runner procedure](../markdown.md#provision-the-dedicated-git-runner).
 
-The future GitHub Docs artifact is `documents.json` with rendered Markdown,
-origins, and partition coverage. The future sysroot artifacts are
+The GitHub Docs artifact is `documents.json` with rendered Markdown, origins,
+and partition coverage verified against the immutable reviewed manifest. Its
+profile allows 6 CPUs, 12 GiB memory, 24 GiB ext4 scratch, and 1,800 seconds of
+execution within a 2,700-second lease. It uses the shared 512 PID and
+131,072-inode limits and permits zero swap. The future sysroot artifacts are
 `alloc.json`, `core.json`, and `std.json` plus their protocol digests.
 The Phase 1 transport ceilings for those profiles are 40 MiB and
-128 MiB per file respectively. Real adapters and trusted projection, input
-manifests, partition completeness, parser expansion limits, and longer
-resource profiles are prerequisites for enabling them. Phase 1 can exercise
-both kinds with a fixed synthetic projection in a fixture-only build.
+128 MiB per file respectively. The sysroot adapter, trusted projection, and
+measured resource profile are future work. Fixture builds can exercise both
+kinds with a fixed synthetic projection.
 
 ## Identity, grants, and recovery
 
@@ -76,7 +78,11 @@ definition and supplies the source filter. Further origins cover contributing
 repository files and explicitly approved external inputs. Every contributing
 origin must match a paired source and output grant. Unknown source lines
 use null. Required documents with unapproved origins fail the candidate.
-Production registration and scheduling of the new kinds are disabled.
+GitHub Docs registration requires a reviewed manifest and an exact profile
+fingerprint. The approval owns the bounded manifest, including canonical
+routes, expected body digests, and Git blob origins. A certificate authorized
+for a different profile cannot claim the job. Sysroot registration remains
+disabled.
 
 Migration `0010` preserves existing rows and digests and fences protocol 1
 leases. The Compose cutover drains active attempts and takes a verified

@@ -1,27 +1,27 @@
 # Markdown sources
 
 The private MCP endpoint serves ordinary Git Markdown, Markdown built from
-approved Git ref tips with a docs.rs-compatible offline Cargo builder, and Markdown from exact
-docs.rs releases. Rustdoc output preserves the public item's Markdown
-docstring. The result carries the item name, source path, source line, and
-reviewed notice separately.
+approved Git ref tips with a docs.rs-compatible offline Cargo builder, Markdown
+from exact docs.rs releases, and rendered GitHub Docs articles. Rustdoc
+preserves the public item's Markdown docstring. Generated articles carry the
+primary path, contributing origins, and attribution.
 
 ## Find, read, and search
 
 Use `markdown.sources` to discover published sources. A Git file entry
 identifies a repository. Pass a context returned by `git.resolve` to select
-one of its commits. Rustdoc entries return a source selector
-containing the immutable snapshot digest. Git Rustdoc selectors also carry a
-Git context. Hosted selectors identify independent crate releases.
+one of its commits. Generated sources return a selector containing the
+immutable snapshot digest. Git-backed selectors also carry a Git context.
+Hosted selectors identify independent crate releases.
 
 Pass up to eight selectors to `markdown.find` or `markdown.search`. All
 Git selectors in the call must share one context. Each result's `document`
 is an exact locator for `markdown.read`. When reading a range or following
 a continuation, retain the original selector and arguments.
 
-`source_path_glob` matches the original source path. Git builds report a
-repository-relative `.rs` path. Hosted builds report a crate-relative
-`.rs` path. `path_glob` matches the generated Markdown path, for example
+`source_path_glob` matches the primary source path. Git Rustdoc reports a
+repository-relative `.rs` path, GitHub Docs an authored `.md` path, and hosted
+Rustdoc a crate-relative `.rs` path. `path_glob` matches the generated Markdown path, for example
 `rustdoc/widget/api/fn.open.md`. Both filters must match when supplied.
 Both match the original Git path for regular and executable `.md` files.
 They use the [anchored Git glob rules](exploration.md#output-approval).
@@ -138,6 +138,55 @@ Sync image and supervisor. Use the [rollback procedure](deployment.md#upgrade-an
 with fresh volumes and keep executable jobs paused while running the
 schema 9 binaries.
 
+## Approve GitHub Docs articles
+
+The GitHub Docs builder supports English authored articles in the Get started
+section for GitHub Free, Pro, and Team. Its initial renderer and article revision
+is `6dd875c27b0a1262bb71679e979059c80ff8de72`. The upstream catalog selector
+`free-pro-team@latest` is evaluated against that pinned catalog. Approval and
+document paths use the immutable version `git-<commit>`. The inventory
+identifies excluded navigation, landing, alias, and generated routes. The
+catalog advertises the `get-started-articles` page family.
+
+Use the offline image to prepare a format 1 review manifest from the exact Git
+tree and inspect it before approving it. Review the eligible routes, primary
+paths, contributing inputs, attribution, and rendered body digests. Each
+contributing file needs a paired source and output grant. The manifest lists
+reviewed Git blobs by path and OID. Sync checks their modes, paths, and OIDs in
+the approved generation before exporting those files.
+
+The `github_docs` approval input includes `repository_id`, `reference`,
+`commit_oid`, `approved_generation`, `locale` (`en`), `product`
+(`free-pro-team`), `version` (`git-<commit>`), `page_families`
+(`["get-started-articles"]`), `profile_sha256`, and `review_sha256`. Hash the
+canonical compact UTF-8 JSON of the exact runner profile and review manifest.
+The review preparation command emits canonical JSON without a trailing
+newline. Compute `review_sha256` with `sha256sum "$manifest_file"`. For the
+profile, emit compact JSON without a newline in this field order.
+
+~~~sh
+jq -cj '{builder,contract,image_digest,implementation,toolchain,provision_manifest}' \
+  "$profile_file" | sha256sum
+~~~
+
+The migrator checks the manifest and stores it with the approval. Use a new
+source ID if the approved generation, revision, scope, profile, or review
+changes. A moving ref becomes ineligible when it leaves the reviewed generation
+or commit.
+
+~~~sh
+docker compose --profile operator run --rm --no-deps \
+  -v "$approval_file:/approval.json:ro" \
+  -v "$manifest_file:/review.json:ro" migrate \
+  --register-markdown-source --approval-file /approval.json --manifest-file /review.json
+~~~
+
+Sync compares each completion with the reviewed routes, bodies, and origins.
+An incomplete or mismatched result cannot replace a snapshot. Discovery and
+readback preserve GitHub attribution, the content license, the source commit,
+and the modification notice. Per-document metadata includes the canonical
+upstream URL and language. [Upstream license scope](https://github.com/github/docs/blob/6dd875c27b0a1262bb71679e979059c80ff8de72/README.md#license)
+
 ## Provision the dedicated Git runner
 
 Use a dedicated non-root Linux service identity with access to its explicitly
@@ -218,6 +267,18 @@ service clears the filesystem before reuse and kills an expired job's
 cgroup independently of the supervisor. An interrupted supervisor scopes
 startup cleanup to its installation label and slot. If cleanup fails, keep
 the slot unavailable until the owned container and mount have been checked.
+
+For GitHub Docs, configure a separate builder service, certificate and slot.
+Provision the pinned Node image using the
+[GitHub Docs builder procedure](../scripts/rustdoc/github-docs/README.md).
+The runner profile uses builder `github_docs`,
+implementation `github-docs-1`, toolchain `node-26_13_1-npm-11_20_0`, and
+contract `1`. Use the exact provisioned manifest and image digests. Start the
+root-owned scratch service with `--runtime-profile github-docs` and reserve
+24 GiB. This profile enforces 6 CPUs, 12 GiB memory, zero swap, 512 PIDs,
+131,072 scratch inodes, and 1,800 seconds of execution inside a 2,700-second
+lease. It shares the single executable lease with Cargo and returns a
+`documents.json` artifact of at most 40 MiB.
 
 ## Qualification
 

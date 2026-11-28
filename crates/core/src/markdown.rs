@@ -1,4 +1,4 @@
-//! Reviewed Rustdoc input and output coordinates shared by Sync and Serve.
+//! Reviewed Markdown input and output coordinates shared by Sync and Serve.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +55,12 @@ pub enum Input {
         product: String,
         version: String,
         page_families: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_generation: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_sha256: Option<String>,
     },
     RustSysrootRustdoc {
         repository_id: String,
@@ -84,6 +90,13 @@ impl Grants {
 }
 
 impl Input {
+    pub fn github_docs_profile(&self) -> Option<&str> {
+        match self {
+            Self::GithubDocs { profile_sha256, .. } => profile_sha256.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::GitRustdoc { .. } => "git_rustdoc",
@@ -187,6 +200,10 @@ impl Approval {
                 product,
                 version,
                 page_families,
+                commit_oid,
+                approved_generation,
+                profile_sha256,
+                review_sha256,
                 ..
             } if !slug(locale)
                 || !slug(product)
@@ -195,7 +212,21 @@ impl Approval {
                 || matches!(version.as_str(), "latest" | "stable" | "main")
                 || !(1..=16).contains(&page_families.len())
                 || !page_families.iter().all(|family| slug(family))
-                || page_families.windows(2).any(|pair| pair[0] >= pair[1]) =>
+                || page_families.windows(2).any(|pair| pair[0] >= pair[1])
+                || !(match (approved_generation, profile_sha256, review_sha256) {
+                    (None, None, None) => true,
+                    (Some(generation), Some(profile), Some(review)) => {
+                        *generation >= 0
+                            && valid_digest(profile)
+                            && valid_digest(review)
+                            && locale == "en"
+                            && product == "free-pro-team"
+                            && *version == format!("git-{commit_oid}")
+                            && page_families == &["get-started-articles"]
+                            && self.external_origins.is_empty()
+                    }
+                    _ => false,
+                }) =>
             {
                 return Err("invalid GitHub Docs partition".into());
             }
