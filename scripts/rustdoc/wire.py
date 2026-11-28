@@ -2,11 +2,36 @@
 
 import json
 import struct
+from dataclasses import dataclass
 
 
 HEADER_BYTES = 16 * 1024
 BUNDLE_BYTES = 256 * 1024 * 1024
 JSON_BYTES = 128 * 1024 * 1024
+DOCUMENTS_BYTES = 40 * 1024 * 1024
+GITHUB_DOCS_IMPLEMENTATION = "github-docs-1"
+GITHUB_DOCS_TOOLCHAIN = "node-26_13_1-npm-11_20_0"
+GITHUB_DOCS_REVIEW = "github-docs-review.json"
+PID_LIMIT = 512
+SCRATCH_INODES = 131_072
+
+
+@dataclass(frozen=True)
+class RuntimeLimits:
+    cpus: int
+    memory_gib: int
+    scratch_gib: int
+    execution_seconds: int
+
+    @property
+    def scratch_bytes(self):
+        return self.scratch_gib * 1024**3
+
+
+RUNTIMES = {
+    "standard": RuntimeLimits(4, 8, 16, 1050),
+    "github-docs": RuntimeLimits(6, 12, 24, 1800),
+}
 
 
 def read_exact(reader, size):

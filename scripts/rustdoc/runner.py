@@ -20,7 +20,8 @@ import subprocess
 import time
 import uuid
 
-from wire import BUNDLE_BYTES, JSON_BYTES, read_body, read_header, write_body, write_header
+from wire import (BUNDLE_BYTES, DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_TOOLCHAIN,
+                  JSON_BYTES, PID_LIMIT, RUNTIMES, read_body, read_header, write_body, write_header)
 
 
 PROTOCOL = 2
@@ -28,11 +29,6 @@ HEX = re.compile(r"[a-f0-9]{64}")
 IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]+@sha256:([a-f0-9]{64})")
 LABEL = "org.docs-mcp.builder-installation"
 ENTRYPOINT = ["/usr/local/bin/python3", "-EsB", "/opt/builder/workload.py"]
-BUILDER_LIMITS = {
-    "git_rustdoc": ("rustdoc.json", JSON_BYTES),
-    "github_docs": ("projection.json", 40 * 1024 * 1024),
-    "rust_sysroot_rustdoc": ("projection.json", 40 * 1024 * 1024),
-}
 
 
 def rpc(config, tls, request, outgoing=None, incoming=None):
@@ -76,6 +72,24 @@ class Profile:
     toolchain: str
     provision_manifest: str
 
+    @property
+    def runtime(self):
+        if self.builder == "github_docs" and self.implementation == GITHUB_DOCS_IMPLEMENTATION:
+            return "github-docs"
+        return "standard"
+
+    @property
+    def limits(self):
+        return RUNTIMES[self.runtime]
+
+    @property
+    def artifact(self):
+        if self.builder == "git_rustdoc":
+            return "rustdoc.json", JSON_BYTES
+        if self.runtime == "github-docs":
+            return "documents.json", DOCUMENTS_BYTES
+        return "projection.json", DOCUMENTS_BYTES
+
     @classmethod
     def load(cls, path, fixture):
         data = path.read_bytes()
@@ -83,7 +97,7 @@ class Profile:
             raise ValueError("builder profile file too large")
         profile = cls(**json.loads(data))
         if (type(profile.contract) is not int or profile.contract != 1
-                or profile.builder not in BUILDER_LIMITS
+                or profile.builder not in {"git_rustdoc", "github_docs", "rust_sysroot_rustdoc"}
                 or not HEX.fullmatch(profile.image_digest)
                 or not HEX.fullmatch(profile.provision_manifest)):
             raise ValueError("invalid builder profile")
@@ -91,7 +105,10 @@ class Profile:
             if (profile.implementation != "f2201305fdb6da6a980bbe4ff5176d14e5030bc4"
                     or profile.toolchain != "nightly-2026-11-25"):
                 raise ValueError("wrong Cargo adapter or toolchain")
-        elif not fixture:
+        elif profile.runtime == "github-docs":
+            if profile.toolchain != GITHUB_DOCS_TOOLCHAIN:
+                raise ValueError("wrong GitHub Docs toolchain")
+        elif not fixture or profile.implementation != "synthetic-1":
             raise ValueError("requested builder is disabled")
         return profile
 
@@ -106,6 +123,8 @@ class Docker:
         self.engine_version = config.engine_version
         self.image = config.image
         self.provision_manifest = profile.provision_manifest
+        self.runtime = profile.runtime
+        self.limits = profile.limits
         self.diagnostics = config.fixture_diagnostics
         match = IMAGE.fullmatch(self.image)
         if not match or match.group(1) != profile.image_digest:
@@ -159,18 +178,28 @@ class Docker:
         if installation["owner"]:
             scratch_rpc(scratch, "release", token=installation["owner"]["token"])
 
+    def installation(self, scratch):
+        installation = scratch_rpc(scratch, "status")
+        if installation.get("runtime_profile", "standard") != self.runtime:
+            raise ValueError("runner profile does not match the root-owned scratch runtime profile")
+        return {**installation, "socket": scratch}
+
     @contextmanager
     def workload(self, slot, installation, argument, deadline):
         source, work = (Path(slot[name]) for name in ("input", "work"))
         if (source.parent != work.parent or source.resolve(strict=True) != source
                 or work.resolve(strict=True) != work or any("," in str(path) for path in (source, work))):
             raise ValueError("untrusted scratch mount path")
+        limits = self.limits
+        if self.runtime == "github-docs":
+            argument = [self.runtime, *argument]
         container = self.call(
             "container", "create", "--pull=never", "--init", "--user=12001:12001",
             "--network=none", "--ipc=private", "--cgroupns=private", "--restart=no",
             "--cgroup-parent", installation["slice"], "--cap-drop=ALL", "--read-only",
             "--security-opt=no-new-privileges:true", "--security-opt=apparmor=docker-default",
-            "--pids-limit=512", "--cpus=4", "--memory=8g", "--memory-swap=8g",
+            f"--pids-limit={PID_LIMIT}", f"--cpus={limits.cpus}",
+            f"--memory={limits.memory_gib}g", f"--memory-swap={limits.memory_gib}g",
             "--ulimit=core=0:0", "--ulimit=nofile=4096:4096", "--shm-size=64m", "--log-driver=none",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m,nr_inodes=16384,mode=1777",
             "--mount", f"type=bind,src={source},dst=/input,readonly,bind-recursive=disabled",
@@ -186,8 +215,7 @@ class Docker:
         finally:
             self.remove(container, installation["installation"])
 
-    @staticmethod
-    def verify_container(record, installation, source, work):
+    def verify_container(self, record, installation, source, work):
         host = record["HostConfig"]
         if (host["Privileged"] or host["Devices"] or host["DeviceRequests"]
                 or host["Binds"] or host["PortBindings"] or host["VolumesFrom"]
@@ -195,8 +223,8 @@ class Docker:
                 or host["NetworkMode"] != "none" or host["IpcMode"] != "private"
                 or host["CgroupnsMode"] != "private" or host["CgroupParent"] != installation["slice"]
                 or set(host["CapDrop"]) != {"ALL"} or host["CapAdd"]
-                or host["PidsLimit"] != 512 or host["NanoCpus"] != 4_000_000_000
-                or host["Memory"] != 8 * 1024**3 or host["MemorySwap"] != host["Memory"]
+                or host["PidsLimit"] != PID_LIMIT or host["NanoCpus"] != self.limits.cpus * 10**9
+                or host["Memory"] != self.limits.memory_gib * 1024**3 or host["MemorySwap"] != host["Memory"]
                 or not host["ReadonlyRootfs"] or record["Config"]["User"] != "12001:12001"):
             raise PermissionError("Docker container settings differ from the required profile")
         allowed = {(str(source), "/input", False), (str(work), "/work", True)}
@@ -235,9 +263,9 @@ class Docker:
         )
 
 
-def collect(slot, builder):
+def collect(slot, artifact):
     """Copy only the expected regular artifact after the workload has stopped."""
-    name, limit = BUILDER_LIMITS[builder]
+    name, limit = artifact
     directory = os.open(Path(slot["work"]) / "run", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     output = Path(slot["input"]) / name
     try:
@@ -270,7 +298,7 @@ def run_once(config, tls, docker, profile, installation, slot):
     if job["status"] != "job":
         return job["status"]
     if (job["identity"]["profile"] != vars(profile)
-            or job["expected_artifacts"] != [list(BUILDER_LIMITS[profile.builder])]
+            or job["expected_artifacts"] != [list(profile.artifact)]
             or not HEX.fullmatch(job["build_key"])
             or str(uuid.UUID(job["job_id"])) != job["job_id"]
             or type(job["attempt"]) is not int or not 1 <= job["attempt"] <= 3):
@@ -284,20 +312,20 @@ def run_once(config, tls, docker, profile, installation, slot):
         path.chmod(0o444)
     deadline = job["execution_seconds"]
     failure = "timeout"
-    if type(deadline) is int and 1 <= deadline <= 1050:
+    if type(deadline) is int and 1 <= deadline <= profile.limits.execution_seconds:
         def active():
             try:
                 return rpc(config, tls, {"operation": "active", **identity})["status"] == "accepted"
             except (OSError, EOFError, ValueError):
                 return False
 
-        arguments = ["fixture"] if config.fixture and profile.builder != "git_rustdoc" else []
+        arguments = ["fixture"] if profile.implementation == "synthetic-1" else []
         if active():
             with docker.workload(slot, installation, arguments, deadline) as container:
                 failure = docker.execute(container, deadline, active)
     if failure is None:
         try:
-            outgoing, artifact = collect(slot, profile.builder)
+            outgoing, artifact = collect(slot, profile.artifact)
         except (OSError, ValueError):
             failure = "invalid_artifact"
         else:
@@ -335,8 +363,7 @@ def main():
     with (config.state / "runner.lock").open("a") as instance:
         fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
         docker.preflight()
-        installation = scratch_rpc(config.slot_socket, "status")
-        installation["socket"] = config.slot_socket
+        installation = docker.installation(config.slot_socket)
         docker.reconcile(config.slot_socket, installation)
         if config.check or config.check_lifecycle:
             probes = ["probe-disk", "probe-wait"] if config.check_lifecycle else ["probe"]
@@ -368,7 +395,7 @@ def main():
                         slot = None
                 except (OSError, EOFError, ValueError, subprocess.SubprocessError) as error:
                     print(f"builder runner stopped processing an attempt: {type(error).__name__}", flush=True)
-                    installation.update(scratch_rpc(config.slot_socket, "status"))
+                    installation = docker.installation(config.slot_socket)
                     docker.preflight()
                     docker.reconcile(config.slot_socket, installation)
                     slot = None

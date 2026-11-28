@@ -1,4 +1,4 @@
-"""Fixed entry point for the non-root offline Cargo and synthetic builders."""
+"""Fixed entry point for confined, offline documentation builders."""
 
 from errno import ENOSPC
 from hashlib import file_digest
@@ -12,17 +12,21 @@ import tarfile
 import time
 import tomllib
 
-from wire import BUNDLE_BYTES, JSON_BYTES
+from wire import (BUNDLE_BYTES, DOCUMENTS_BYTES, GITHUB_DOCS_IMPLEMENTATION, GITHUB_DOCS_REVIEW,
+                  GITHUB_DOCS_TOOLCHAIN, JSON_BYTES, PID_LIMIT, RUNTIMES, SCRATCH_INODES)
 
 
 CARGO = "/opt/rust-nightly/bin/cargo"
 RUSTDOC = "/opt/rust-nightly/bin/rustdoc"
+NODE = "/opt/node/bin/node"
+TSX = "/opt/github-docs/node_modules/tsx/dist/cli.mjs"
+GITHUB_DOCS_ADAPTER = "/opt/github-docs/src/docs-mcp-builder/adapter.ts"
 TARGET = "x86_64-unknown-linux-gnu"
 WORK = Path("/work/run")
 INPUT = Path("/input")
 
 
-def unpack(bundle, root, *, workspace_bundle):
+def unpack(bundle, root, *, workspace_bundle, github_docs=False):
     """Extract only bounded ordinary entries into a fresh job directory."""
     seen = set()
     total = 0
@@ -30,6 +34,12 @@ def unpack(bundle, root, *, workspace_bundle):
         for index, member in enumerate(archive):
             path = PurePosixPath(member.name)
             total += member.size
+            if github_docs:
+                allowed = (member.name == GITHUB_DOCS_REVIEW or
+                           (len(path.parts) >= 2 and path.parts[0] == "workspace"))
+            else:
+                allowed = (not workspace_bundle or
+                           (len(path.parts) >= 2 and path.parts[0] in {"workspace", "registry"}))
             if (path.is_absolute() or path.as_posix() != member.name or not path.parts
                     or ".." in path.parts or len(path.parts) > 66
                     or len(member.name.encode()) > 1100
@@ -37,8 +47,7 @@ def unpack(bundle, root, *, workspace_bundle):
                     or path in seen or index >= 20_000 or total > BUNDLE_BYTES
                     or member.pax_headers or member.type == tarfile.GNUTYPE_SPARSE
                     or (not member.isfile() and (workspace_bundle or not member.isdir()))
-                    or (workspace_bundle and (len(path.parts) < 2 or
-                        path.parts[0] not in {"workspace", "registry"}))):
+                    or not allowed):
                 raise ValueError("invalid builder archive entry")
             seen.add(path)
             destination = root.joinpath(*path.parts)
@@ -50,7 +59,9 @@ def unpack(bundle, root, *, workspace_bundle):
                 shutil.copyfileobj(source, target, length=64 * 1024)
             if destination.stat().st_size != member.size:
                 raise ValueError("truncated builder archive entry")
-            destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+            destination.chmod(0o755 if not github_docs and member.mode & 0o111 else 0o644)
+    if github_docs and PurePosixPath(GITHUB_DOCS_REVIEW) not in seen:
+        raise ValueError("missing GitHub Docs review manifest")
 
 
 def status(pid):
@@ -58,7 +69,7 @@ def status(pid):
                 if ":\t" in line)
 
 
-def verify_boundary():
+def verify_boundary(limits):
     uid, gid = os.getresuid(), os.getresgid()
     if (uid != (12001,) * 3 or gid != (12001,) * 3 or set(os.getgroups()) - {12001}):
         raise PermissionError("wrong workload identity")
@@ -74,14 +85,14 @@ def verify_boundary():
         raise PermissionError("unexpected workload network interface")
     cgroup = Path("/sys/fs/cgroup")
     if any((cgroup / name).read_text().strip() != expected for name, expected in {
-        "cpu.max": "400000 100000", "memory.max": str(8 * 1024**3),
-        "memory.swap.max": "0", "pids.max": "512",
+        "cpu.max": f"{limits.cpus * 100000} 100000", "memory.max": str(limits.memory_gib * 1024**3),
+        "memory.swap.max": "0", "pids.max": str(PID_LIMIT),
     }.items()):
         raise PermissionError("unexpected workload cgroup limits")
     if not os.statvfs("/").f_flag & os.ST_RDONLY or not os.statvfs(INPUT).f_flag & os.ST_RDONLY:
         raise PermissionError("writable root or input")
     scratch = os.statvfs(WORK)
-    if (scratch.f_blocks * scratch.f_frsize > 16 * 1024**3 or scratch.f_files > 131_072
+    if (scratch.f_blocks * scratch.f_frsize > limits.scratch_bytes or scratch.f_files > SCRATCH_INODES
             or not scratch.f_flag & os.ST_NOSUID or not scratch.f_flag & os.ST_NODEV):
         raise PermissionError("unexpected scratch limits")
 
@@ -180,18 +191,42 @@ def build_cargo(coordinates):
     artifact.rename(WORK / "rustdoc.json")
 
 
+def build_github_docs():
+    output = WORK / "documents.json"
+    scratch_tmp = WORK / "tmp"
+    scratch_tmp.mkdir()
+    subprocess.run(
+        [NODE, "--max-old-space-size=8192", TSX, "--tsconfig", "/opt/github-docs/tsconfig.json",
+         GITHUB_DOCS_ADAPTER, str(WORK / "workspace"),
+         str(WORK / GITHUB_DOCS_REVIEW), str(output)],
+        cwd=WORK, stdin=subprocess.DEVNULL, check=True,
+        env={
+            "PATH": "/opt/node/bin:/usr/bin:/bin", "HOME": str(WORK), "TMPDIR": str(scratch_tmp),
+            "LC_ALL": "C.UTF-8", "TZ": "UTC", "NODE_ENV": "production", "ENABLED_LANGUAGES": "en",
+            "THROW_ON_EMPTY": "true",
+        },
+    )
+    if not 0 < output.stat().st_size <= DOCUMENTS_BYTES:
+        raise ValueError("invalid GitHub Docs artifact size")
+
+
 def main():
+    arguments = sys.argv[1:]
+    github_docs = arguments[:1] == ["github-docs"]
+    if github_docs:
+        arguments = arguments[1:]
+    limits = RUNTIMES["github-docs" if github_docs else "standard"]
     try:
-        verify_boundary()
+        verify_boundary(limits)
     except (OSError, KeyError, ValueError) as error:
         print(f"workload confinement: {error}", file=sys.stderr)
         return 42
-    if sys.argv[1:] == ["probe"]:
+    if arguments == ["probe"]:
         return 0
-    if sys.argv[1:] == ["probe-wait"]:
+    if arguments == ["probe-wait"]:
         time.sleep(60)
         return 0
-    if sys.argv[1:] == ["probe-disk"]:
+    if arguments == ["probe-disk"]:
         try:
             os.setuid(0)
         except PermissionError:
@@ -200,7 +235,7 @@ def main():
             return 42
         with (WORK / "quota-probe").open("xb") as test:
             try:
-                os.posix_fallocate(test.fileno(), 0, 16 * 1024**3)
+                os.posix_fallocate(test.fileno(), 0, limits.scratch_bytes)
             except OSError as error:
                 return 0 if error.errno == ENOSPC else 42
         return 42
@@ -210,13 +245,26 @@ def main():
         with bundle.open("rb") as source:
             if file_digest(source, "sha256").hexdigest() != job["identity"]["bundle_sha256"]:
                 raise ValueError("wrong input digest")
-        unpack(bundle, WORK, workspace_bundle=True)
-        kind = job["identity"]["profile"]["builder"]
-        if kind == "git_rustdoc":
+        profile = job["identity"]["profile"]
+        kind = profile["builder"]
+        implementation = profile["implementation"]
+        if github_docs:
+            if (arguments or kind != "github_docs" or implementation != GITHUB_DOCS_IMPLEMENTATION
+                    or profile["toolchain"] != GITHUB_DOCS_TOOLCHAIN or profile["contract"] != 1):
+                raise ValueError("GitHub Docs lease does not match the workload profile")
+            if not (os.access(NODE, os.X_OK) and Path(TSX).is_file() and Path(GITHUB_DOCS_ADAPTER).is_file()):
+                print("GitHub Docs runtime or adapter unavailable in the provisioned image", file=sys.stderr)
+                return 43
+            unpack(bundle, WORK, workspace_bundle=True, github_docs=True)
+            build_github_docs()
+        elif kind == "git_rustdoc" and not arguments:
             if not all(os.access(path, os.X_OK) for path in (CARGO, RUSTDOC, "/usr/bin/cc", "/usr/bin/make")):
                 return 43
+            unpack(bundle, WORK, workspace_bundle=True)
             build_cargo(job["identity"]["coordinates"])
-        elif kind in {"github_docs", "rust_sysroot_rustdoc"} and sys.argv[1:] == ["fixture"]:
+        elif (kind in {"github_docs", "rust_sysroot_rustdoc"}
+              and implementation == "synthetic-1" and arguments == ["fixture"]):
+            unpack(bundle, WORK, workspace_bundle=True)
             filename = {"github_docs": "fixture-github.json", "rust_sysroot_rustdoc": "fixture-sysroot.json"}[kind]
             shutil.copyfile(WORK / "workspace" / filename, WORK / "projection.json")
         else:

@@ -15,11 +15,9 @@ import subprocess
 import time
 import uuid
 
+from wire import RUNTIMES, SCRATCH_INODES
 
 WORKER = 12001
-MIB = 1024 * 1024
-SLOT_BYTES = 16 * 1024 * MIB
-INODES = 131_072
 HEX_ID = re.compile(r"[a-f0-9]{64}")
 CGROUP = Path("/sys/fs/cgroup")
 
@@ -38,11 +36,13 @@ def tool(*args, allow_missing=False):
 
 
 class Slot:
-    def __init__(self, root, installation, uid, gid):
+    def __init__(self, root, installation, uid, gid, runtime_profile="standard"):
         self.root = root
         self.installation = installation
         self.uid = uid
         self.gid = gid
+        self.runtime_profile = runtime_profile
+        self.limits = RUNTIMES[runtime_profile]
         self.state_path = root / "state.json"
         self.backing = root / "scratch.ext4"
         self.mount = root / "scratch"
@@ -67,6 +67,8 @@ class Slot:
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else None
         if self.state and self.state["installation"] != str(self.installation):
             raise ValueError("slot installation identity changed")
+        if self.state and self.state.get("runtime_profile", "standard") != runtime_profile:
+            raise ValueError("cannot change the runtime profile of an allocated slot")
 
     def save(self, state):
         if state is None:
@@ -110,17 +112,21 @@ class Slot:
         if self.state:
             raise ValueError("scratch slot is already allocated")
         self.detach()
-        state = {"installation": str(self.installation), "token": uuid.uuid4().hex}
+        state = {"installation": str(self.installation), "token": uuid.uuid4().hex,
+                 "runtime_profile": self.runtime_profile}
         self.save(state)
         try:
             if not self.backing.exists():
-                tool("/usr/bin/fallocate", "-l", str(SLOT_BYTES), str(self.backing))
+                tool("/usr/bin/fallocate", "-l", str(self.limits.scratch_bytes), str(self.backing))
             info = self.backing.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                    or info.st_mode & 0o077 or info.st_size != SLOT_BYTES
-                    or info.st_blocks * 512 < SLOT_BYTES):
+                    or info.st_mode & 0o077 or info.st_size != self.limits.scratch_bytes
+                    or info.st_blocks * 512 < self.limits.scratch_bytes):
                 raise ValueError("scratch backing file is not fully allocated")
-            tool("/usr/sbin/mkfs.ext4", "-q", "-F", "-b", "4096", "-N", str(INODES), "-m", "0",
+            # Use 256 groups on the 24 GiB image so mkfs does not round the inode count up.
+            group_layout = ["-g", "24576"] if self.runtime_profile == "github-docs" else []
+            tool("/usr/sbin/mkfs.ext4", "-q", "-F", "-b", "4096", *group_layout,
+                 "-N", str(SCRATCH_INODES), "-m", "0",
                  "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", str(self.backing))
             tool("/usr/sbin/losetup", "--find", "--show", "--nooverlap", str(self.backing))
             loop = self.associated_device()
@@ -138,7 +144,8 @@ class Slot:
             os.chown(target, WORKER, WORKER)
             target.chmod(0o755)
             actual = os.statvfs(target)
-            if actual.f_files > INODES or actual.f_blocks * actual.f_frsize > SLOT_BYTES:
+            if (actual.f_files > SCRATCH_INODES
+                    or actual.f_blocks * actual.f_frsize > self.limits.scratch_bytes):
                 raise ValueError("scratch filesystem exceeds its limits")
         except (OSError, ValueError, subprocess.SubprocessError):
             self.detach()
@@ -163,7 +170,8 @@ class Slot:
 
     def reply(self, request):
         if request == {"operation": "status"}:
-            return {"slice": self.slice, "owner": self.state, "installation": str(self.installation)}
+            return {"slice": self.slice, "owner": self.state, "installation": str(self.installation),
+                    "runtime_profile": self.runtime_profile}
         if request == {"operation": "allocate"}:
             return self.allocate()
         if not self.state or request.get("token") != self.state["token"]:
@@ -171,7 +179,7 @@ class Slot:
         if request.keys() == {"operation", "token", "container", "seconds"} and request["operation"] == "arm":
             if (self.scope() or not isinstance(request["container"], str)
                     or not HEX_ID.fullmatch(request["container"]) or type(request["seconds"]) is not int
-                    or not 1 <= request["seconds"] <= 1050):
+                    or not 1 <= request["seconds"] <= self.limits.execution_seconds):
                 raise ValueError("invalid watchdog admission")
             self.save({**self.state, "container": request["container"],
                        "deadline": boot_seconds() + request["seconds"], "boot_id": self.boot_id})
@@ -233,8 +241,9 @@ def main():
     parser.add_argument("--installation", type=uuid.UUID, required=True)
     parser.add_argument("--supervisor-uid", type=int, required=True)
     parser.add_argument("--supervisor-gid", type=int, required=True)
+    parser.add_argument("--runtime-profile", choices=RUNTIMES, default="standard")
     args = parser.parse_args()
-    slot = Slot(args.root, args.installation, args.supervisor_uid, args.supervisor_gid)
+    slot = Slot(args.root, args.installation, args.supervisor_uid, args.supervisor_gid, args.runtime_profile)
     with (args.root / "slot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         slot.serve()

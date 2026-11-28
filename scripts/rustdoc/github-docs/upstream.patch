@@ -1,0 +1,315 @@
+diff --git a/src/article-api/lib/normalize-markdown.ts b/src/article-api/lib/normalize-markdown.ts
+index f0163a1..c3973ba 100644
+--- a/src/article-api/lib/normalize-markdown.ts
++++ b/src/article-api/lib/normalize-markdown.ts
+@@ -1,3 +1,5 @@
++import { outsideCode } from '@/docs-mcp-builder/markdown'
++
+ // Centralizes cleanup for transformer output returned by .md URLs and Accept: text/markdown.
+ // The article-body API uses the same path, so every transformer gets the same rules.
+ // Empty conditional sections often leave visually noisy blank lines in markdown output.
+@@ -6,5 +8,7 @@ export function collapseBlankLines(content: string): string {
+ }
+
+ export function normalizeRenderedMarkdown(content: string): string {
+-  return collapseBlankLines(content)
++  return process.env.DOCS_MCP_GITHUB_BUILDER
++    ? outsideCode(content, collapseBlankLines)
++    : collapseBlankLines(content)
+ }
+diff --git a/src/article-api/middleware/article-body.ts b/src/article-api/middleware/article-body.ts
+index 20192f2..11c05ed 100644
+--- a/src/article-api/middleware/article-body.ts
++++ b/src/article-api/middleware/article-body.ts
+@@ -52,7 +52,7 @@ async function createContextualizedRenderingRequest(
+ }
+
+ // pathValidationMiddleware and pageValidationMiddleware fill req.pageinfo before getArticleBody.
+-export async function getArticleBody(req: ExtendedRequestWithPageInfo) {
++export async function getArticleBody(req: Pick<ExtendedRequestWithPageInfo, 'query' | 'pageinfo'>) {
+   const { page, pathname, archived } = req.pageinfo
+
+   if (archived?.isArchived)
+diff --git a/src/article-api/middleware/pagelist.ts b/src/article-api/middleware/pagelist.ts
+index 841cedd..682bf37 100644
+--- a/src/article-api/middleware/pagelist.ts
++++ b/src/article-api/middleware/pagelist.ts
+@@ -165,7 +165,7 @@ router.get(
+   }),
+ )
+
+-function versionMatcher(key: string, targetVersion: string, targetLang: string) {
++export function versionMatcher(key: string, targetVersion: string, targetLang: string) {
+   const versionFromPermalink = getVersionStringFromPath(key)
+
+   if (!versionFromPermalink) {
+diff --git a/src/article-api/transformers/article-transformer.ts b/src/article-api/transformers/article-transformer.ts
+index d1f9c91..34d5412 100644
+--- a/src/article-api/transformers/article-transformer.ts
++++ b/src/article-api/transformers/article-transformer.ts
+@@ -10,7 +10,11 @@ export class ArticleTransformer implements PageTransformer {
+   async transform(page: Page, _pathname: string, context: Context): Promise<string> {
+     const body = await page.render({ ...context, markdownRequested: true })
+     const title = page.title
+-    const intro = page.intro ? await page.renderProp('intro', context, { textOnly: true }) : ''
++    const intro = page.intro ? await page.renderProp(
++      'intro',
++      process.env.DOCS_MCP_GITHUB_BUILDER ? { ...context, markdownRequested: true } : context,
++      { textOnly: !process.env.DOCS_MCP_GITHUB_BUILDER },
++    ) : ''
+
+     let result = `# ${title}\n\n`
+     if (intro) result += `${intro}\n\n`
+diff --git a/src/content-render/index.ts b/src/content-render/index.ts
+index 376b8f8..c2621cb 100644
+--- a/src/content-render/index.ts
++++ b/src/content-render/index.ts
+@@ -41,7 +41,8 @@ export async function renderContent(
+     template = await renderLiquid(template, context)
+     if (context.markdownRequested) {
+       // Skip remark without internal links; link rewriting is the only markdownRequested transformation.
+-      if (!/\]\(\s*<?\//.test(template) && !/\]:\s*\//.test(template)) {
++      if (!process.env.DOCS_MCP_GITHUB_BUILDER &&
++          !/\]\(\s*<?\//.test(template) && !/\]:\s*\//.test(template)) {
+         return template.trim()
+       }
+       return await renderMarkdown(template, context)
+diff --git a/src/content-render/liquid/engine.ts b/src/content-render/liquid/engine.ts
+index 1d39d62..45c3085 100644
+--- a/src/content-render/liquid/engine.ts
++++ b/src/content-render/liquid/engine.ts
+@@ -1,4 +1,7 @@
+-import { Liquid } from 'liquidjs'
++import { Liquid, defaultOptions } from 'liquidjs'
++import { join } from 'node:path'
++import { ROOT } from '@/frame/lib/constants'
++import { recordInput } from '@/docs-mcp-builder/provenance'
+ import GithubSlugger from 'github-slugger'
+ import Data from './data'
+ import Octicon from './octicon'
+@@ -21,6 +24,24 @@ const indentedDataReferenceTag = IndentedDataReference as unknown as LiquidTagDe
+ export const engine = new Liquid({
+   extname: '.html',
+   dynamicPartials: false,
++  ...(process.env.DOCS_MCP_GITHUB_BUILDER ? {
++    strictVariables: true,
++    lenientIf: true,
++    root: [join(ROOT, 'data', 'includes')],
++    partials: [join(ROOT, 'data', 'includes')],
++    layouts: [join(ROOT, 'data', 'includes')],
++    fs: {
++      ...defaultOptions.fs,
++      async readFile(path: string) {
++        recordInput(path)
++        return defaultOptions.fs.readFile(path)
++      },
++      readFileSync(path: string) {
++        recordInput(path)
++        return defaultOptions.fs.readFileSync(path)
++      },
++    },
++  } : {}),
+ })
+
+ engine.registerTag('indented_data_reference', indentedDataReferenceTag)
+diff --git a/src/content-render/liquid/index.ts b/src/content-render/liquid/index.ts
+index e9a30bd..0bbdaed 100644
+--- a/src/content-render/liquid/index.ts
++++ b/src/content-render/liquid/index.ts
+@@ -1,10 +1,13 @@
+ import { processLiquidPost } from './post'
+ import { engine } from './engine'
++import { trackEnvironment } from '@/docs-mcp-builder/provenance'
+ import type { Context } from '@/types'
+
+ export async function renderLiquid(template: string, context: Context): Promise<string> {
+   if (template.includes('{%') || template.includes('{{')) {
+-    template = await engine.parseAndRender(template, context)
++    template = await engine.parseAndRender(
++      template, process.env.DOCS_MCP_GITHUB_BUILDER ? trackEnvironment(context) : context,
++    )
+   }
+   template = processLiquidPost(template)
+   return template
+diff --git a/src/content-render/liquid/post.ts b/src/content-render/liquid/post.ts
+index 54787a1..7fb1ac9 100644
+--- a/src/content-render/liquid/post.ts
++++ b/src/content-render/liquid/post.ts
+@@ -1,12 +1,13 @@
++import { outsideCode } from '@/docs-mcp-builder/markdown'
++
+ const endLine: string = '</a>\r?\n'
+ const blankLine: string = '\\s*?[\r\n]*'
+ const startNextLine: string = '[^\\S\r\n]*?[-\\*] <a'
+ const blankLineInList: RegExp = new RegExp(`(${endLine})${blankLine}(${startNextLine})`, 'mg')
+
+ export function processLiquidPost(template: string): string {
+-  template = cleanUpListEmptyLines(template)
+-  template = cleanUpExtraEmptyLines(template)
+-  return template
++  const clean = (part: string) => cleanUpExtraEmptyLines(cleanUpListEmptyLines(part))
++  return process.env.DOCS_MCP_GITHUB_BUILDER ? outsideCode(template, clean) : clean(template)
+ }
+
+ // Remove blank lines left by product-versioned TOC items so one list does not split in two.
+diff --git a/src/content-render/unified/annotate.ts b/src/content-render/unified/annotate.ts
+index 0205c7f..e33a494 100644
+--- a/src/content-render/unified/annotate.ts
++++ b/src/content-render/unified/annotate.ts
+@@ -1,3 +1,5 @@
++import { join } from 'node:path'
++import { ROOT } from '@/frame/lib/constants'
+ // Annotate fences split single-line comments into rendered notes beside code examples.
+
+ import { load } from 'js-yaml'
+@@ -54,7 +56,7 @@ interface ElementNode {
+   position?: Position
+ }
+
+-const languages = load(fs.readFileSync('./data/code-languages.yml', 'utf8')) as Record<
++const languages = load(fs.readFileSync(process.env.DOCS_MCP_GITHUB_BUILDER ? join(ROOT, 'data/code-languages.yml') : './data/code-languages.yml', 'utf8')) as Record<
+   string,
+   LanguageConfig
+ >
+diff --git a/src/content-render/unified/code-header.ts b/src/content-render/unified/code-header.ts
+index 4c81ce1..db13478 100644
+--- a/src/content-render/unified/code-header.ts
++++ b/src/content-render/unified/code-header.ts
+@@ -1,3 +1,5 @@
++import { join } from 'node:path'
++import { ROOT } from '@/frame/lib/constants'
+ import { load } from 'js-yaml'
+ import fs from 'fs'
+ import { visit } from 'unist-util-visit'
+@@ -17,7 +19,7 @@ interface LanguageConfig {
+
+ type Languages = Record<string, LanguageConfig>
+
+-const languages = load(fs.readFileSync('./data/code-languages.yml', 'utf8')) as Languages
++const languages = load(fs.readFileSync(process.env.DOCS_MCP_GITHUB_BUILDER ? join(ROOT, 'data/code-languages.yml') : './data/code-languages.yml', 'utf8')) as Languages
+
+ export default function codeHeader() {
+   return (tree: Root) => {
+diff --git a/src/content-render/unified/processor.ts b/src/content-render/unified/processor.ts
+index bc2f532..5381eda 100644
+--- a/src/content-render/unified/processor.ts
++++ b/src/content-render/unified/processor.ts
+@@ -1,3 +1,4 @@
++import { canonicalLink } from '@/docs-mcp-builder/markdown'
+ import { unified } from 'unified'
+ import remarkParse from 'remark-parse'
+ import gfm from 'remark-gfm'
+@@ -92,6 +93,14 @@ export function createMarkdownOnlyProcessor(context: Context): UnifiedProcessor
+       .use(markUnescapedAlertMarkers)
+       // TypeScript's unified plugin types do not model context-bound transformer factories.
+       .use(rewriteLocalLinks as unknown as (ctx: Context) => void, context)
++      .use(() => (tree: Root) => {
++        if (!process.env.DOCS_MCP_GITHUB_BUILDER) return
++        visit(tree, ['link', 'image', 'definition'], (node) => {
++          if ('url' in node && typeof node.url === 'string') {
++            node.url = canonicalLink(node.url, context.currentPath as string)
++          }
++        })
++      })
+       .use(remarkStringify, {
+         handlers: { text: textWithAlertMarkers },
+       }) as unknown as UnifiedProcessor
+diff --git a/src/content-render/unified/rewrite-local-links.ts b/src/content-render/unified/rewrite-local-links.ts
+index c8eeaa6..04ccc5a 100644
+--- a/src/content-render/unified/rewrite-local-links.ts
++++ b/src/content-render/unified/rewrite-local-links.ts
+@@ -1,3 +1,4 @@
++import { recordInput } from '@/docs-mcp-builder/provenance'
+ import path from 'path'
+ import type { Link, LinkReference, Definition, Text } from 'mdast'
+ import type { Node } from 'unist'
+@@ -197,6 +198,7 @@ async function getNewTitle(href: string, context: Context, child: Text, original
+     const line = child.position?.start.line || 1
+     throw autotitleResolutionError(originalHref || href, line, context)
+   }
++  recordInput(page.fullPath)
+   return await page.renderProp('title', getTitleContext(page, href, context), { textOnly: true })
+ }
+
+diff --git a/src/data-directory/lib/get-data.ts b/src/data-directory/lib/get-data.ts
+index e138ed7..5aab87e 100644
+--- a/src/data-directory/lib/get-data.ts
++++ b/src/data-directory/lib/get-data.ts
+@@ -1,3 +1,4 @@
++import { collect, recordInput, replay } from '@/docs-mcp-builder/provenance'
+ import fs from 'fs'
+ import path from 'path'
+
+@@ -67,10 +68,16 @@ function getDeepDataByDir(
+     const key = dirent.isDirectory() ? dirent.name : dirent.name.replace(/\.yml$/, '')
+     if (dirent.isDirectory()) {
+       things[key] = getDeepDataByDir(`${dottedPath}.${key}`, dir, englishRoot)
+-    } else if (dirent.name.endsWith('.yml')) {
+-      things[key] = getYamlContent(dir, path.posix.join(relPath, dirent.name), englishRoot)
+-    } else if (dirent.name.endsWith('.md')) {
+-      things[key] = getMarkdownContent(dir, path.posix.join(relPath, dirent.name), englishRoot)
++    } else if (dirent.name.endsWith('.yml') || dirent.name.endsWith('.md')) {
++      const filename = path.posix.join(relPath, dirent.name)
++      const read = dirent.name.endsWith('.yml') ? getYamlContent : getMarkdownContent
++      if (process.env.DOCS_MCP_GITHUB_BUILDER && dottedPath.split('.')[0] === 'tables') {
++        Object.defineProperty(things, key, {
++          enumerable: true, get: () => read(dir, filename, englishRoot),
++        })
++      } else {
++        things[key] = read(dir, filename, englishRoot)
++      }
+     } else {
+       throw new Error(`don't know how to read '${dirent.name}'`)
+     }
+@@ -302,7 +309,9 @@ const getFileContent = (
+   const filePath = root ? path.join(root, relPath) : relPath
+   if (DEBUG_JIT_DATA_READS) logger.info('READ', { filePath })
+   try {
+-    return fs.readFileSync(filePath, 'utf-8')
++    const contents = fs.readFileSync(filePath, 'utf-8')
++    recordInput(filePath)
++    return contents
+   } catch (err) {
+     if ((err as FileSystemError).code === 'ENOENT') {
+       if (englishRoot && root !== englishRoot) {
+@@ -321,6 +330,7 @@ function memoize<Args extends unknown[], Return>(
+   func: (...args: Args) => Return,
+ ): (...args: Args) => Return {
+   const cache = new Map<string, Return>()
++  const origins = new Map<string, Set<string>>()
+   return (...args: Args) => {
+     if (process.env.NODE_ENV === 'development') {
+       return func(...args)
+@@ -328,8 +338,16 @@ function memoize<Args extends unknown[], Return>(
+
+     const key = args.join(':')
+     if (!cache.has(key)) {
+-      cache.set(key, func(...args))
++      if (process.env.DOCS_MCP_GITHUB_BUILDER) {
++        const files = new Set<string>()
++        cache.set(key, collect(files, () => func(...args)))
++        origins.set(key, files)
++      } else {
++        cache.set(key, func(...args))
++      }
+     }
++    const files = origins.get(key)
++    if (files) replay(files)
+     return cache.get(key) as Return
+   }
+ }
+diff --git a/src/frame/lib/create-tree.ts b/src/frame/lib/create-tree.ts
+index 90dfaec..f662c07 100644
+--- a/src/frame/lib/create-tree.ts
++++ b/src/frame/lib/create-tree.ts
+@@ -41,8 +41,8 @@ export default async function createTree(
+       const msg = `Cannot find a content file at ${originalPath}. Check the 'children' frontmatter in the parent index.md.`
+
+       if (
+-        originalPath === 'content/early-access' ||
+-        originalPath.startsWith('content/early-access/')
++        originalPath === path.join(basePath, 'early-access') ||
++        originalPath.startsWith(path.join(basePath, 'early-access') + path.sep)
+       ) {
+         if (!warnedMissingPaths.has(originalPath)) {
+           warnedMissingPaths.add(originalPath)
