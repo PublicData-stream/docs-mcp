@@ -6,8 +6,9 @@ and confined reader support SHA-1 and SHA-256. Sync verifies private
 candidates and supports atomic publication, rollback, and guarded
 maintenance. MCP tools discover approved repositories, read pinned snapshots,
 search source bytes, and inspect approved history. Markdown tools also serve
-Rustdoc prose from approved Git builds and exact docs.rs releases, plus
-reviewed GitHub Docs articles rendered offline from a pinned Git revision.
+Rustdoc prose from approved Git builds and exact docs.rs releases, reviewed
+GitHub Docs articles rendered offline from a pinned Git revision, and public
+Rust standard-library API Markdown built from a reviewed Rust release.
 [Markdown sources](docs/markdown.md)
 
 Operators can onboard repositories from any host that satisfies the service's

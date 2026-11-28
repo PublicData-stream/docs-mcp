@@ -15,6 +15,10 @@ Reuse the exact four-field context from `git.resolve`. The
 Git tools below and the four Markdown tools. `docs-mcp-serve --tool-schemas`
 exports the registry without connecting to PostgreSQL. [Markdown tools](markdown.md)
 
+The [Markdown locator workflow](markdown.md#follow-an-exact-locator) shows
+the discovery, find, search, and byte-range read exchanges for approved
+GitHub Docs and Rust sysroot sources.
+
 Successful calls and tool errors carry structured JSON and equivalent JSON
 text. Tool errors set `isError` and carry a stable `code` and optional
 `guidance`. JSON-RPC and HTTP errors handle protocol and framing failures.

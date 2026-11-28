@@ -342,14 +342,14 @@ def supervisor(stack, image, *, preflight="client", runtime_profile="standard"):
         try:
             eventually(socket.exists, seconds=10)
 
-            def call(name, *options, expected=0):
+            def call(name, *options, expected=0, fixture=True):
                 result = subprocess.run([
                     *prefix, str(ROOT / "scripts/rustdoc/runner.py"), "--host", stack.env["SYNC_CONTROL_IP"],
                     "--port", "8785", "--server-name", "rustdoc.fixture", "--ca", str(creds / "ca.crt"),
                     "--cert", str(creds / f"{name}.crt"), "--key", str(creds / f"{name}.key"),
                     "--profile", str(creds / f"{name}.json"), "--slot-socket", str(socket), "--state", str(state),
                     "--docker-socket", endpoint, "--daemon-id", daemon, "--engine-version", version,
-                    "--image", image, "--fixture", "--fixture-diagnostics", *options,
+                    "--image", image, *(["--fixture", "--fixture-diagnostics"] if fixture else []), *options,
                 ], capture_output=expected != 0, text=True,
                     timeout=6_300 if runtime_profile == SYSROOT_RUNTIME else 160)
                 assert result.returncode == expected, result.stderr
@@ -357,6 +357,9 @@ def supervisor(stack, image, *, preflight="client", runtime_profile="standard"):
 
             refused = call(preflight, "--check", "--daemon-id", "unapproved-daemon", expected=1)
             assert "wrong Docker daemon or required runtime controls unavailable" in refused.stderr
+            if preflight == "sysroot-wire":
+                refused = call(preflight, "--check", expected=1, fixture=False)
+                assert "reviewed non-root workload image" in refused.stderr
             call(preflight, "--check")
             call(preflight, "--check-lifecycle")
             print(f"Verified {runtime_profile} disk ENOSPC, escalation denial and cgroup watchdog", flush=True)

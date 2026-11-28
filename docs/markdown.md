@@ -2,7 +2,8 @@
 
 The private MCP endpoint serves ordinary Git Markdown, Markdown built from
 approved Git ref tips with a docs.rs-compatible offline Cargo builder, Markdown
-from exact docs.rs releases, and rendered GitHub Docs articles. Rustdoc
+from exact docs.rs releases, rendered GitHub Docs articles, and public
+Rust standard-library API Markdown from the reviewed sysroot release. Rustdoc
 preserves the public item's Markdown docstring. Generated articles carry the
 primary path, contributing origins, and attribution.
 
@@ -21,7 +22,8 @@ a continuation, retain the original selector and arguments.
 
 `source_path_glob` matches the primary source path. Git Rustdoc reports a
 repository-relative `.rs` path, GitHub Docs an authored `.md` path, and hosted
-Rustdoc a crate-relative `.rs` path. `path_glob` matches the generated Markdown path, for example
+Rustdoc a crate-relative `.rs` path. A sysroot alias reports the original
+definition's path. `path_glob` matches the generated Markdown path, for example
 `rustdoc/widget/api/fn.open.md`. Both filters must match when supplied.
 Both match the original Git path for regular and executable `.md` files.
 They use the [anchored Git glob rules](exploration.md#output-approval).
@@ -50,6 +52,29 @@ ID, source kind, document path, and match offset ordering. An empty page
 can have a continuation. Read each page until the cursor is absent and
 check the coverage field. `markdown.read` uses zero-based half-open byte
 ranges, with `utf8` and `base64` encodings.
+
+### Follow an exact locator
+
+The [synthetic MCP exchanges](../scripts/rustdoc/builder_fixtures/mcp-examples.json)
+show both generated kinds and all three established source kinds. Each
+discovery response is excerpted to one source. Search results show the
+locator, origin, and attribution fields needed for the walkthrough.
+
+1. Call `markdown.sources` with `{}` and choose the reviewed source by its
+   `input` and `notice`. For generated sources, use the returned `source`
+   object, including its `snapshot_digest` and any Git `context`. For raw
+   Git Markdown, use the discovered repository and generation with
+   `git.resolve` to get a context for the selected commit.
+2. Call `markdown.find` with `sources` and the exact `path_glob` from the
+   example. For sysroot aliases, `source_path_glob` can narrow the result to
+   the original definition's repository path.
+3. To locate a phrase or symbol, call `markdown.search` with the same
+   selector and the query's `pattern`. Inspect `coverage` and follow
+   `next_cursor` with the original arguments and page limit.
+4. Pass the `document` from a find entry or search hit to `markdown.read`.
+   Use the indicated byte range to read `자료` from a GitHub Docs reusable or
+   `한글` from the sysroot alias. Each range spans six UTF-8 bytes. Use the
+   current discovery results when working outside the fixture.
 
 ## Approve and schedule sources
 
@@ -130,6 +155,14 @@ docker compose --profile operator run --rm --no-deps migrate \
 The job status provides durable failure codes and retry information.
 Revocation and supersession deny new reads and continuations immediately.
 The scheduler cancels stale jobs and Sync rejects their results at publication.
+
+| Status reason | Operator action |
+| --- | --- |
+| `builder_missing_prerequisite` | Verify the selected local image and its reviewed toolchain and OS packages before retrying. |
+| `builder_timeout`, `lease_expired` | Check host capacity, scheduler connectivity, and the slot watchdog. Observe the scheduled retry before requesting another attempt. |
+| `builder_invalid_artifact`, `sysroot_unsupported_format` | Check the job's exact profile, reviewed inputs, and result format. Provision a matching image before retrying. |
+| `sysroot_projection_budget`, `sysroot_projection_nondeterministic` | Inspect projection coverage, limits, and recorded digests. A failed result leaves the approved prior snapshot subject to its current visibility policy. |
+
 Keep the migrator and all roles on the same revision. Before upgrading,
 stop assigning executable jobs and drain active attempts, then take and
 verify a schema 9 backup. Schema 10 cancels the authority of any remaining
@@ -173,6 +206,11 @@ The migrator checks the manifest and stores it with the approval. Use a new
 source ID if the approved generation, revision, scope, profile, or review
 changes. A moving ref becomes ineligible when it leaves the reviewed generation
 or commit.
+
+Use the [synthetic GitHub Docs approval](../scripts/rustdoc/builder_fixtures/github-docs-approval.json)
+as a complete shape example. Replace the example IDs, ref, generation, and
+repeated-character digests with the reviewed values. Confirm a matching
+source/output pair for the authored article and each reusable or data input.
 
 ~~~sh
 docker compose --profile operator run --rm --no-deps \
@@ -230,6 +268,11 @@ Set `profile_sha256` to the reviewed manifest's profile fingerprint and
 license evidence, notice, and paired grants using the usual approval
 structure. A new generation, profile, or input inventory needs a new
 source ID.
+
+The [synthetic sysroot approval](../scripts/rustdoc/builder_fixtures/sysroot-approval.json)
+shows the complete shape. Replace its example IDs, generation, and
+repeated-character digests and review the grants against the selected API
+projection and backtrace origins.
 
 ~~~sh
 docker compose --profile operator run --rm --no-deps \
@@ -348,7 +391,9 @@ defines the Cargo compatibility behavior.
 
 Under the host service manager, run the scratch provisioner as root with
 restart on failure. Give it a canonical root-owned directory with mode
-`0711` on a local filesystem that can reserve 16 GiB. Choose one installation
+`0711` on a local filesystem that can reserve 16 GiB. Each ancestor must be
+owned by root and non-writable to other users or protected by the sticky bit.
+Choose one installation
 UUID and retain it across restarts. Give the supervisor a separate directory
 with mode `0700` and no other ownership ties to the workload UID. Supply the
 scratch service with the supervisor's actual numeric identity.
@@ -418,9 +463,16 @@ lease. It shares the single executable lease with Cargo and returns a
 Use the [contributor workflow](../CONTRIBUTING.md) and
 [deployment prerequisites](deployment-prerequisites.md). Build the
 fixture images with `scripts/phase8/fixtures.sh TAG --current-only`.
-Run the native Cargo and mock builder probe with
+Run the native Cargo and fast protocol probe with
 `sudo -n python3 -B scripts/rustdoc/integration.py --image-tag TAG --builder-image DIGEST_REF`.
-Pass `--legacy-tag TAG` with matching schema 9 role images to rehearse rollback.
+For the full synthetic run, provision the pinned GitHub Docs renderer image
+and add `--github-docs-image DIGEST_REF`. Build the test-only sysroot image
+with `bash scripts/rustdoc/builder_fixtures/build-sysroot.sh TAG` and add
+`--sysroot-fixture-image DIGEST_REF`. This image exercises the normal
+four-artifact container handoff and sysroot projection with synthetic inputs.
+Use a separate authorization and the [sysroot provisioning procedure](../scripts/rustdoc/sysroot/README.md)
+for an upstream bootstrap run. Pass `--legacy-tag TAG` for matching schema 9
+role images and `--sysroot-rollback-tag TAG` for matching schema 10 images.
 Use the [Phase 5 smoke](mcp.md#qualification) with `--markdown-catalog` for
 the Restricted Minikube MCP deployment and the [implementation record](implementation-status.md)
 for observed builder results.

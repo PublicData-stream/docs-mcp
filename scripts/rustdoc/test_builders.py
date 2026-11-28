@@ -15,9 +15,25 @@ import runner
 import slot
 import workload
 import wire
+from builder_fixtures.sysroot_adapter import write_artifacts
 
 
 class BuilderTests(unittest.TestCase):
+    def test_synthetic_sysroot_uses_the_four_artifact_contract(self):
+        job = {"build_key": "a" * 64, "identity": {"bundle_sha256": "b" * 64, "commit_oid": "c" * 40}}
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            manifest, *crate_files = write_artifacts(job, Path(temporary))
+            self.assertEqual([path.name for path in (manifest, *crate_files)],
+                             [name for name, _ in wire.SYSROOT_ARTIFACTS])
+            receipt = json.loads(manifest.read_bytes())
+            self.assertEqual(receipt["build_key"], job["build_key"])
+            self.assertEqual(receipt["commit_oid"], job["identity"]["commit_oid"])
+            for artifact, path in zip(receipt["artifacts"], crate_files, strict=True):
+                raw = path.read_bytes()
+                self.assertEqual(artifact, {"name": path.name, "bytes": len(raw),
+                                            "sha256": sha256(raw).hexdigest()})
+                self.assertEqual(json.loads(raw)["format_version"], receipt["format"])
+
     def test_safe_archive_rejects_duplicates_and_nonregular_members(self):
         ordinary = ("workspace/src/lib.rs", tarfile.REGTYPE)
         for entries in ([ordinary, ordinary], [("workspace/../outside", tarfile.REGTYPE)],

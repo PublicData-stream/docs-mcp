@@ -27,3 +27,16 @@ Requalify network filtering, UID mapping, filesystem behavior, and the actual wo
 The serve and sync images use Git `2.54.1` built from its SHA-256-checked source archive with its bundled regex implementation for musl and the default collision-detecting SHA-1 implementation. Sync uses its restricted transport broker for HTTPS. The search worker uses ripgrep `16.0.0` at `669cb4c755db20b26c3af3d923c042ae224c7496`, with PCRE2 disabled. See the [RFC baseline notice](RFC-MCP-DOCKER-LICENSE) for adapted code. Runtime Git and ripgrep notices are installed in their consuming images. Qualify distribution obligations before publishing images.
 
 [Git release archive](https://www.kernel.org/pub/software/scm/git/) · [Ripgrep release source](https://github.com/BurntSushi/ripgrep/commit/669cb4c755db20b26c3af3d923c042ae224c7496) · [Docker rootless mode](https://docs.docker.com/engine/security/rootless/)
+
+## Documentation builder host
+
+Use native Linux amd64 with the explicitly selected local rootful Docker
+daemon, systemd cgroup v2, Docker seccomp and enforcing AppArmor. Reserve
+separate host account identities for the supervisor and workload. The
+workload uses numeric UID and GID `12001`. The supervisor's rootful Docker
+socket access grants host-root authority. The dedicated scratch service
+requires ext4, loop devices on the host, and enough free space for the
+active profile's reserved slot. Configure the immutable image and
+provisioning digests and the private mTLS enrollment before enabling Sync
+acquisition. Use the rootless Minikube harness for the supplemental read-side
+smoke. [Builder provisioning](markdown.md#provision-the-dedicated-git-runner)

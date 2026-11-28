@@ -103,9 +103,13 @@ revocations and credential changes made after the backup before reopening.
 
 Catalog migration `0008` adds exploration approval version 3. Migration
 `0009` adds Rustdoc approvals, jobs, and published Markdown. Migration
-`0010` adds builder receipts and generated-document provenance. For a schema
-10 rollback, restore the verified schema 9 backup with the matching binaries
-and keep executable builds paused. To return from schema 9 to schema 8, restore the verified pre-upgrade schema 8 backup into
+`0010` adds builder receipts and generated-document provenance and fences
+old runner leases. Migration `0011` enables explicit sysroot publication.
+For schema 11 rollback to schema 10, restore the verified schema 10 backup
+into fresh volumes and start the matching roles. To return from schema 10
+or 11 to schema 9, restore the verified schema 9 backup with the matching
+binaries and keep executable builds paused. To return from schema 9 to
+schema 8, restore the verified pre-upgrade schema 8 backup into
 fresh volumes and start the matching schema 8 roles. To return to schema 7,
 restore the matching schema 7 backup and roles. Before reopening ingress,
 reapply revocations and revoke sources whose broader approvals were superseded

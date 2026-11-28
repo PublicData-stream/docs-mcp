@@ -109,6 +109,8 @@ jobs:
             sudo -n apt-get update
             sudo -n apt-get install -y nftables python3-jsonschema
           } 2>&1 | tee "$CI_WORK_DIR/logs/host.log"
+      - name: Validate Markdown MCP examples
+        run: python3 -B scripts/rustdoc/builder_fixtures/check_mcp_examples.py
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 26.13.1

@@ -1,0 +1,1017 @@
+{
+  "docsrs_rustdoc": {
+    "markdown.find": {
+      "arguments": {
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "rustdoc/rustdoc_fixture/fn.open.md"
+        },
+        "sources": [
+          {
+            "kind": "docsrs_rustdoc",
+            "snapshot_digest": "8a03bddc508ae763848d7afd1ce97d4ef4837d23c7b110528216d5757794c0b4",
+            "source_id": "35cf5ef7-85b9-4ee0-b006-65ad6a3bc4fa"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "rustdoc/rustdoc_fixture/fn.open.md"
+              },
+              "source": {
+                "kind": "docsrs_rustdoc",
+                "snapshot_digest": "8a03bddc508ae763848d7afd1ce97d4ef4837d23c7b110528216d5757794c0b4",
+                "source_id": "35cf5ef7-85b9-4ee0-b006-65ad6a3bc4fa"
+              }
+            },
+            "item": "rustdoc_fixture::open",
+            "kind": "function",
+            "notice": "Reviewed fixture Rustdoc",
+            "source_line": 1,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "src/lib.rs"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "markdown.read": {
+      "arguments": {
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rustdoc/rustdoc_fixture/fn.open.md"
+          },
+          "source": {
+            "kind": "docsrs_rustdoc",
+            "snapshot_digest": "8a03bddc508ae763848d7afd1ce97d4ef4837d23c7b110528216d5757794c0b4",
+            "source_id": "35cf5ef7-85b9-4ee0-b006-65ad6a3bc4fa"
+          }
+        },
+        "range": {
+          "end": 22,
+          "start": 0
+        }
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": 22,
+          "returned_count": 1
+        },
+        "data": "Rustdoc fixture needle",
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rustdoc/rustdoc_fixture/fn.open.md"
+          },
+          "source": {
+            "kind": "docsrs_rustdoc",
+            "snapshot_digest": "8a03bddc508ae763848d7afd1ce97d4ef4837d23c7b110528216d5757794c0b4",
+            "source_id": "35cf5ef7-85b9-4ee0-b006-65ad6a3bc4fa"
+          }
+        },
+        "encoding": "utf8",
+        "item": "rustdoc_fixture::open",
+        "kind": "function",
+        "next_cursor": null,
+        "notice": "Reviewed fixture Rustdoc",
+        "requested_range": {
+          "end": 22,
+          "start": 0
+        },
+        "returned_range": {
+          "end": 22,
+          "start": 0
+        },
+        "source_line": 1,
+        "source_path": {
+          "encoding": "utf8",
+          "value": "src/lib.rs"
+        },
+        "total_bytes": 50
+      }
+    },
+    "markdown.sources": {
+      "arguments": {},
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "input": {
+              "format": 61,
+              "kind": "docsrs_rustdoc",
+              "package": "rustdoc-fixture",
+              "target": "x86_64-unknown-linux-gnu",
+              "version": "1.0.0"
+            },
+            "notice": "Reviewed fixture Rustdoc",
+            "source": {
+              "kind": "docsrs_rustdoc",
+              "snapshot_digest": "8a03bddc508ae763848d7afd1ce97d4ef4837d23c7b110528216d5757794c0b4",
+              "source_id": "35cf5ef7-85b9-4ee0-b006-65ad6a3bc4fa"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "pagination": "live"
+      }
+    }
+  },
+  "git_markdown": {
+    "markdown.find": {
+      "arguments": {
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "docs/source.md"
+        },
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_markdown"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "docs/source.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+                  "generation_id": "0",
+                  "object_format": "sha256",
+                  "repository_id": "11111111-2222-4333-8444-000000000002"
+                },
+                "kind": "git_markdown"
+              }
+            },
+            "notice": "Reviewed Markdown",
+            "source_path": {
+              "encoding": "utf8",
+              "value": "docs/source.md"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "markdown.read": {
+      "arguments": {
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "docs/source.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_markdown"
+          }
+        },
+        "range": {
+          "end": 22,
+          "start": 0
+        }
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": 22,
+          "returned_count": 1
+        },
+        "data": "Rustdoc fixture needle",
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "docs/source.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_markdown"
+          }
+        },
+        "encoding": "utf8",
+        "next_cursor": null,
+        "notice": "Reviewed Markdown",
+        "requested_range": {
+          "end": 22,
+          "start": 0
+        },
+        "returned_range": {
+          "end": 22,
+          "start": 0
+        },
+        "source_path": {
+          "encoding": "utf8",
+          "value": "docs/source.md"
+        },
+        "total_bytes": 32
+      }
+    },
+    "markdown.sources": {
+      "arguments": {},
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "generation_id": "0",
+            "kind": "git_markdown",
+            "notice": "Synthetic metadata notice",
+            "repository_id": "11111111-2222-4333-8444-000000000002"
+          }
+        ],
+        "next_cursor": null,
+        "pagination": "live"
+      }
+    }
+  },
+  "git_rustdoc": {
+    "markdown.find": {
+      "arguments": {
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "rustdoc/rustdoc_fixture/fn.open.md"
+        },
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_rustdoc",
+            "snapshot_digest": "4bb73e11e26ead42b91affccd759305a12eefb609105989d903177c6ed155fc2",
+            "source_id": "413c3a96-a781-4bf6-a96e-5f08d6967f2e"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "rustdoc/rustdoc_fixture/fn.open.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+                  "generation_id": "0",
+                  "object_format": "sha256",
+                  "repository_id": "11111111-2222-4333-8444-000000000002"
+                },
+                "kind": "git_rustdoc",
+                "snapshot_digest": "4bb73e11e26ead42b91affccd759305a12eefb609105989d903177c6ed155fc2",
+                "source_id": "413c3a96-a781-4bf6-a96e-5f08d6967f2e"
+              }
+            },
+            "item": "rustdoc_fixture::open",
+            "kind": "function",
+            "notice": "Reviewed fixture Rustdoc",
+            "source_line": 3,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "src/lib.rs"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "markdown.read": {
+      "arguments": {
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rustdoc/rustdoc_fixture/fn.open.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_rustdoc",
+            "snapshot_digest": "4bb73e11e26ead42b91affccd759305a12eefb609105989d903177c6ed155fc2",
+            "source_id": "413c3a96-a781-4bf6-a96e-5f08d6967f2e"
+          }
+        },
+        "range": {
+          "end": 22,
+          "start": 0
+        }
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": 22,
+          "returned_count": 1
+        },
+        "data": "Rustdoc fixture needle",
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rustdoc/rustdoc_fixture/fn.open.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "git_rustdoc",
+            "snapshot_digest": "4bb73e11e26ead42b91affccd759305a12eefb609105989d903177c6ed155fc2",
+            "source_id": "413c3a96-a781-4bf6-a96e-5f08d6967f2e"
+          }
+        },
+        "encoding": "utf8",
+        "item": "rustdoc_fixture::open",
+        "kind": "function",
+        "next_cursor": null,
+        "notice": "Reviewed fixture Rustdoc",
+        "requested_range": {
+          "end": 22,
+          "start": 0
+        },
+        "returned_range": {
+          "end": 22,
+          "start": 0
+        },
+        "source_line": 3,
+        "source_path": {
+          "encoding": "utf8",
+          "value": "src/lib.rs"
+        },
+        "total_bytes": 22
+      }
+    },
+    "markdown.sources": {
+      "arguments": {},
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "input": {
+              "kind": "git_rustdoc",
+              "package": "rustdoc-fixture",
+              "reference": "refs/heads/approved/rustdoc",
+              "repository_id": "11111111-2222-4333-8444-000000000002",
+              "target": "x86_64-unknown-linux-gnu",
+              "workspace": null
+            },
+            "notice": "Reviewed fixture Rustdoc",
+            "source": {
+              "context": {
+                "commit_oid": "a4546b2d02a937e5fbec1f5080e6b792794df928acdd40034d6f7e2804df8180",
+                "generation_id": "0",
+                "object_format": "sha256",
+                "repository_id": "11111111-2222-4333-8444-000000000002"
+              },
+              "kind": "git_rustdoc",
+              "snapshot_digest": "4bb73e11e26ead42b91affccd759305a12eefb609105989d903177c6ed155fc2",
+              "source_id": "413c3a96-a781-4bf6-a96e-5f08d6967f2e"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "pagination": "live"
+      }
+    }
+  },
+  "github_docs": {
+    "markdown.find": {
+      "arguments": {
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+        },
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "github_docs",
+            "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+            "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "canonical_url": "https://docs.github.com/en/get-started/article",
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+                  "generation_id": "0",
+                  "object_format": "sha256",
+                  "repository_id": "11111111-2222-4333-8444-000000000002"
+                },
+                "kind": "github_docs",
+                "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+                "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+              }
+            },
+            "item": "Fixture article",
+            "kind": "article",
+            "language": "en",
+            "notice": "GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source revision fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11. Rendered and adapted to Markdown. Review fixture owner. Synthetic rendered article.",
+            "origins": [
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "content/get-started/article.md"
+              },
+              {
+                "kind": "repository",
+                "line": null,
+                "path": "data/reusables/fixture/intro.md"
+              },
+              {
+                "kind": "repository",
+                "line": null,
+                "path": "data/ui.yml"
+              }
+            ],
+            "source_line": 1,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "content/get-started/article.md"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "markdown.read": {
+      "arguments": {
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "github_docs",
+            "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+            "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+          }
+        },
+        "range": {
+          "end": 57,
+          "start": 51
+        }
+      },
+      "result": {
+        "canonical_url": "https://docs.github.com/en/get-started/article",
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": 6,
+          "returned_count": 1
+        },
+        "data": "자료",
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "github_docs",
+            "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+            "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+          }
+        },
+        "encoding": "utf8",
+        "item": "Fixture article",
+        "kind": "article",
+        "language": "en",
+        "next_cursor": null,
+        "notice": "GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source revision fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11. Rendered and adapted to Markdown. Review fixture owner. Synthetic rendered article.",
+        "origins": [
+          {
+            "kind": "repository",
+            "line": 1,
+            "path": "content/get-started/article.md"
+          },
+          {
+            "kind": "repository",
+            "line": null,
+            "path": "data/reusables/fixture/intro.md"
+          },
+          {
+            "kind": "repository",
+            "line": null,
+            "path": "data/ui.yml"
+          }
+        ],
+        "requested_range": {
+          "end": 57,
+          "start": 51
+        },
+        "returned_range": {
+          "end": 57,
+          "start": 51
+        },
+        "source_line": 1,
+        "source_path": {
+          "encoding": "utf8",
+          "value": "content/get-started/article.md"
+        },
+        "total_bytes": 183
+      }
+    },
+    "markdown.search": {
+      "arguments": {
+        "literal": true,
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+        },
+        "pattern": "자료",
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+              "generation_id": "0",
+              "object_format": "sha256",
+              "repository_id": "11111111-2222-4333-8444-000000000002"
+            },
+            "kind": "github_docs",
+            "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+            "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "matches": [
+          {
+            "canonical_url": "https://docs.github.com/en/get-started/article",
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "github-docs/en/free-pro-team/git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11/get-started/article.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+                  "generation_id": "0",
+                  "object_format": "sha256",
+                  "repository_id": "11111111-2222-4333-8444-000000000002"
+                },
+                "kind": "github_docs",
+                "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+                "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+              }
+            },
+            "excerpt_range": {
+              "end": 74,
+              "start": 51
+            },
+            "item": "Fixture article",
+            "kind": "article",
+            "language": "en",
+            "notice": "GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source revision fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11. Rendered and adapted to Markdown. Review fixture owner. Synthetic rendered article.",
+            "origins": [
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "content/get-started/article.md"
+              },
+              {
+                "kind": "repository",
+                "line": null,
+                "path": "data/reusables/fixture/intro.md"
+              },
+              {
+                "kind": "repository",
+                "line": null,
+                "path": "data/ui.yml"
+              }
+            ],
+            "source_line": 1,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "content/get-started/article.md"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "scan_complete": true
+      }
+    },
+    "markdown.sources": {
+      "arguments": {},
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "input": {
+              "approved_generation": 0,
+              "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+              "kind": "github_docs",
+              "locale": "en",
+              "page_families": [
+                "get-started-articles"
+              ],
+              "product": "free-pro-team",
+              "profile_sha256": "e959e71841e21ab634c1a1aa908c2e3949f0937f63813061b2f9b217649c7421",
+              "reference": "refs/heads/approved/github-docs",
+              "repository_id": "11111111-2222-4333-8444-000000000002",
+              "review_sha256": "6d8e814f7f67b993d07ef899e6022a2f2208f277180de3f03fa5d6f049e57b24",
+              "version": "git-fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11"
+            },
+            "notice": "GitHub Docs by GitHub, Inc., licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source revision fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11. Rendered and adapted to Markdown. Review fixture owner. Synthetic rendered article.",
+            "source": {
+              "context": {
+                "commit_oid": "fb61e62ec7e5d966f19f780b3a444ed803cd5bda8130e569f7d370f977745b11",
+                "generation_id": "0",
+                "object_format": "sha256",
+                "repository_id": "11111111-2222-4333-8444-000000000002"
+              },
+              "kind": "github_docs",
+              "snapshot_digest": "af622fc012314f94099cdcb02e338d61d5e7acfd78765cdd936d7870e8cf6a6c",
+              "source_id": "b461ddd9-321d-4100-9c35-66056000bfd7"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "pagination": "live"
+      }
+    }
+  },
+  "rust_sysroot_rustdoc": {
+    "markdown.find": {
+      "arguments": {
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "rust-sysroot/std/struct.Fixture.md"
+        },
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+              "generation_id": "0",
+              "object_format": "sha1",
+              "repository_id": "11111111-2222-4333-8444-000000000001"
+            },
+            "kind": "rust_sysroot_rustdoc",
+            "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+            "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "rust-sysroot/std/struct.Fixture.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+                  "generation_id": "0",
+                  "object_format": "sha1",
+                  "repository_id": "11111111-2222-4333-8444-000000000001"
+                },
+                "kind": "rust_sysroot_rustdoc",
+                "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+                "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+              }
+            },
+            "item": "std::Fixture",
+            "kind": "struct",
+            "notice": "Disposable Rust sysroot qualification",
+            "origins": [
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "library/alloc/src/lib.rs"
+              },
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "library/std/src/lib.rs"
+              }
+            ],
+            "source_line": 1,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "library/alloc/src/lib.rs"
+            }
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "markdown.read": {
+      "arguments": {
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rust-sysroot/std/struct.Fixture.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+              "generation_id": "0",
+              "object_format": "sha1",
+              "repository_id": "11111111-2222-4333-8444-000000000001"
+            },
+            "kind": "rust_sysroot_rustdoc",
+            "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+            "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+          }
+        },
+        "range": {
+          "end": 342,
+          "start": 336
+        }
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": 6,
+          "returned_count": 1
+        },
+        "data": "한글",
+        "document": {
+          "path": {
+            "encoding": "utf8",
+            "value": "rust-sysroot/std/struct.Fixture.md"
+          },
+          "source": {
+            "context": {
+              "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+              "generation_id": "0",
+              "object_format": "sha1",
+              "repository_id": "11111111-2222-4333-8444-000000000001"
+            },
+            "kind": "rust_sysroot_rustdoc",
+            "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+            "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+          }
+        },
+        "encoding": "utf8",
+        "item": "std::Fixture",
+        "kind": "struct",
+        "next_cursor": null,
+        "notice": "Disposable Rust sysroot qualification",
+        "origins": [
+          {
+            "kind": "repository",
+            "line": 1,
+            "path": "library/alloc/src/lib.rs"
+          },
+          {
+            "kind": "repository",
+            "line": 1,
+            "path": "library/std/src/lib.rs"
+          }
+        ],
+        "requested_range": {
+          "end": 342,
+          "start": 336
+        },
+        "returned_range": {
+          "end": 342,
+          "start": 336
+        },
+        "source_line": 1,
+        "source_path": {
+          "encoding": "utf8",
+          "value": "library/alloc/src/lib.rs"
+        },
+        "total_bytes": 354
+      }
+    },
+    "markdown.search": {
+      "arguments": {
+        "literal": true,
+        "path_glob": {
+          "encoding": "utf8",
+          "value": "rust-sysroot/std/struct.Fixture.md"
+        },
+        "pattern": "한글",
+        "sources": [
+          {
+            "context": {
+              "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+              "generation_id": "0",
+              "object_format": "sha1",
+              "repository_id": "11111111-2222-4333-8444-000000000001"
+            },
+            "kind": "rust_sysroot_rustdoc",
+            "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+            "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+          }
+        ]
+      },
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "matches": [
+          {
+            "document": {
+              "path": {
+                "encoding": "utf8",
+                "value": "rust-sysroot/std/struct.Fixture.md"
+              },
+              "source": {
+                "context": {
+                  "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+                  "generation_id": "0",
+                  "object_format": "sha1",
+                  "repository_id": "11111111-2222-4333-8444-000000000001"
+                },
+                "kind": "rust_sysroot_rustdoc",
+                "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+                "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+              }
+            },
+            "excerpt_range": {
+              "end": 353,
+              "start": 309
+            },
+            "item": "std::Fixture",
+            "kind": "struct",
+            "notice": "Disposable Rust sysroot qualification",
+            "origins": [
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "library/alloc/src/lib.rs"
+              },
+              {
+                "kind": "repository",
+                "line": 1,
+                "path": "library/std/src/lib.rs"
+              }
+            ],
+            "source_line": 1,
+            "source_path": {
+              "encoding": "utf8",
+              "value": "library/alloc/src/lib.rs"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "scan_complete": true
+      }
+    },
+    "markdown.sources": {
+      "arguments": {},
+      "result": {
+        "coverage": {
+          "complete": true,
+          "reason": null,
+          "returned_bytes": null,
+          "returned_count": 1
+        },
+        "entries": [
+          {
+            "input": {
+              "api_scope": "public_std",
+              "approved_generation": 0,
+              "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+              "kind": "rust_sysroot_rustdoc",
+              "profile_sha256": "8ad0d640cf439a2c0fec77111787dc7dbaae16d57937d841c7a76b541073b36d",
+              "reference": "refs/tags/1.100.1",
+              "release": "1.100.1",
+              "repository_id": "11111111-2222-4333-8444-000000000001",
+              "review_sha256": "9b107b6e9939ca87fa5cba1a13eab6468a34e42387f391a698a094efe586433a",
+              "target": "x86_64-unknown-linux-gnu"
+            },
+            "notice": "Disposable Rust sysroot qualification",
+            "source": {
+              "context": {
+                "commit_oid": "f6ac64d8ec2d61aa73f19c8b8a65138b6c245c9a",
+                "generation_id": "0",
+                "object_format": "sha1",
+                "repository_id": "11111111-2222-4333-8444-000000000001"
+              },
+              "kind": "rust_sysroot_rustdoc",
+              "snapshot_digest": "fe7f9966d0fd305a9f6d1ddd311ec2c923430298e4238fc7b7d9d2821890765a",
+              "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2"
+            }
+          }
+        ],
+        "next_cursor": null,
+        "pagination": "live"
+      }
+    }
+  }
+}
