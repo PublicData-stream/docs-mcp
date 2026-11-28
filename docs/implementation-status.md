@@ -1509,3 +1509,76 @@ temporary work areas, and live source enrollment remains an operator action.
 Scoped Compose resources, the ext4 slot, fixture image tags, acquisition
 inputs, and the disposable Minikube profile were removed. Qualification logs
 remain under `/tmp`.
+
+## Rust sysroot Markdown projection
+
+Work-package Phase 4 used implementation commit `b804598` on 2026-11-28.
+The pinned Rust 1.100.1 release commit was
+`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf` for `x86_64-unknown-linux-gnu`.
+The Compose host used Linux amd64 kernel `7.0.0-44-generic`, native rootful
+Docker 29.10.1, Compose 5.8.0, cgroup v2 with systemd, enforcing AppArmor,
+and ext4-backed disposable storage. The local sysroot image manifest was
+`sha256:4fc0e958ea0e301de10c92657bac8cf9dab726d9ce34fa4ec5d93a8f05fac0f7`
+with provisioning manifest
+`c939144f4ec5e875b79d6dc63a0e81a4dae0b8a9cbab3733ddf89468b6eafa74`.
+
+- The locked offline Rust gate passed, including the new format, budget,
+  alias, link, visibility, grant, and signature fixtures. The supervisor
+  and provisioning Python suites passed 16 tests. Workflow lint and
+  documentation links passed.
+- The native Phase 1 Compose regression passed the catalog migration,
+  SHA-1 and SHA-256 reader oracles, raw MCP wire checks, and the pinned
+  TypeScript MCP client 2.4.0 probe.
+- The synthetic builder probe passed explicit publication and validation
+  compatibility, request replay, cross-crate origin denial, revocation
+  during upload, and atomic rejection of invalid or divergent output.
+  It migrated a populated schema 10 catalog to schema 11, restored schema
+  11 into a fresh stack, and rolled back from the verified schema 10
+  backup with the matching binaries. The first synthetic run reached
+  publication and stopped at the backup schema allowlist. The full replay
+  passed with schema 11 enabled and its explicit job modes checked.
+- The Restricted Minikube replay passed on Minikube 1.39.0 with rootless
+  Docker, Kubernetes 1.37.0 and containerd 2.3.4. It served migrated
+  Markdown, GitHub Docs, and the sysroot fixture, including its exact
+  locator, search, and definition and alias provenance. The initial Job
+  wait timed out after a root-owned image archive delayed import. The
+  fresh replay passed with the archive written by the harness user.
+- Two fresh non-root, offline bootstrap jobs passed the normal mTLS and
+  Sync publication path with the reviewed release inputs seeded into a
+  disposable active Git generation. Both produced 30,940 documents and
+  35,987,473 accounted snapshot bytes. They reused one canonical snapshot
+  `8158ad6f5ba129f900160dfbce7381fba48c89ddb11e1d56b9ac275e2825eee2`
+  and recorded two build receipts. Both raw manifests matched
+  `07ef533b67bf028b1f36245da39aa6301add17ab093a8f9cc67185bd0117f973`.
+  The raw crate sizes and digests matched the Phase 3 artifact table.
+- MCP discovery, exact read, and search checked the required Std types and
+  `Vec::push`. A checksum-verified same-release HTML archive supplied eight
+  reference pages. Representative checks covered `Vec`'s `Clone` impl,
+  `Iterator::Item`, and the definition and const stability of `Vec::push`.
+  Revoking the disposable approval hid the published source and denied
+  its previously issued exact read locator.
+- The end-to-end jobs took 53.501 s and 44.240 s. Peak measurements across
+  the jobs were 53.368 CPU seconds, 4,074,778,624 bytes of workload memory,
+  1,251,815,424 bytes of scratch, 22,877 scratch inodes, and 482,258,944
+  bytes of Sync cgroup memory.
+
+The coverage receipt counted nine mandatory routes before and after
+the qualification grants. It records 45 unresolved export references,
+123 unresolved links, 28 withheld docstrings, and candidate routes with
+unmapped source spans. Route counts can include several aliases of one
+definition. The projector reports blanket and synthetic impls separately
+and omits them from v1. Structural declarations use outlines where member
+detail is on separate pages. Additional cfg metadata remains unavailable
+for items that lack it in the pinned JSON. This qualification used a
+seeded, reviewed release generation. Full-history upstream scheduler
+ingestion and live enrollment remain separate gates.
+
+Reproduction uses `scripts/phase8/fixtures.sh` with `--current-only` and
+`scripts/rustdoc/integration.py` with the rebuilt fixture tag. The real
+run used `--sysroot-only`, `--sysroot-image`, `--rust-release-repository`,
+`--rust-backtrace-repository`, and `--rust-html-oracle`.
+The synthetic run used `--sysroot-rollback-tag` for the schema 10 images
+built from `16a443e`.
+The Minikube run used `scripts/phase5/minikube.py --markdown-catalog`.
+The disposable Compose stacks, Minikube profiles, test image tags, build
+inputs and SDK fixtures were removed. Qualification logs remain under `/tmp`.

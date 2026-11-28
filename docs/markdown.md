@@ -189,7 +189,7 @@ upstream URL and language. [Upstream license scope](https://github.com/github/do
 
 ## Validate a Rust sysroot build
 
-Use this procedure for the validation-only `rust_sysroot_rustdoc` profile.
+Use this procedure to validate or publish the reviewed `rust_sysroot_rustdoc` profile.
 It builds public `std`, `core`, and `alloc` Rustdoc JSON for Rust 1.100.1
 on `x86_64-unknown-linux-gnu`. Start with the signed release tag
 `refs/tags/1.100.1` and peeled commit
@@ -245,7 +245,59 @@ Validation succeeds with reason `sysroot_artifacts_verified` and reports
 the verified compiler, format, crate names, byte counts, and SHA-256 digests.
 Raw files are discarded. Validation jobs and their results stay outside the
 published MCP catalog. Revoke queued work with `--revoke-markdown-source`
-and drain the active lease before reverting to earlier schema 10 binaries.
+and drain active leases before a catalog rollback.
+
+### Publish Rust sysroot Markdown
+
+Stop publication writers and take a verified schema 10 backup before
+applying migration `0011`. Start the matching Sync and Serve binaries on
+schema 11. Roll back by restoring the schema 10 backup into fresh volumes
+and starting its matching binaries.
+
+Review the exact `public_std` partition, the redistribution evidence and
+notices, and paired grants for the generated `rust-sysroot/std/` paths.
+Each alias and member uses the original definition as its primary source
+path. Contributing re-exports, impls and included documentation need their
+own matching source and output grants. A narrower grant can publish a
+nonempty subset of the reviewed partition. The compiler's release and
+target remain part of the approval coordinates.
+
+Use the same immutable approval and inventory inputs as for validation.
+
+~~~sh
+docker compose --profile operator run --rm --no-deps \
+  -v "$approval_file:/approval.json:ro" -v "$manifest_file:/review.json:ro" migrate \
+  --publish-rust-sysroot --approval-file /approval.json --manifest-file /review.json \
+  --request-id "$request_id"
+docker compose exec -T sync docs-mcp-sync --markdown-status --source "$source_id"
+~~~
+
+Use the same UUID to replay an identical publication request. An
+independent build needs a new UUID. A successful job reports
+`sysroot_markdown_published`, the snapshot digest, the canonical coverage
+counts, and the separate raw artifact digests. The snapshot and receipt
+become visible together, subject to the current Git generation and
+approval. Rebuilding the same approval with identical Markdown reuses
+the snapshot. A different projection for the same approval fails with
+`sysroot_projection_nondeterministic`.
+
+Discover the source using `markdown.sources` and read or search its
+published documents using the existing Markdown tools. For example,
+`rust-sysroot/std/vec/struct.Vec.md` indexes the type, and
+`rust-sysroot/std/vec/struct.Vec/fn.push.md` identifies the inherent method.
+Alternate paths can link to the full docstring on another authorized
+page. The projection labels feature-gated items, const availability,
+and deprecation as reported in Rustdoc JSON. Signature outlines point to
+member pages for public structural details. Coverage reports count
+unresolved references, withheld provenance and docstrings, and omitted
+blanket and synthetic impls. Additional per-item cfg availability needs
+compiler-supplied metadata.
+
+Each sysroot snapshot is limited to 128 MiB including provenance, 50,000
+documents, and 1 MiB per document. The shared Markdown catalog quota is
+1 GiB. Existing ordinary Rustdoc and GitHub Docs snapshots retain their
+32 MiB limit. Sync bounds verification and projection to 180 seconds,
+256,000 item records, 4 million edges, and 200,000 traversal states.
 
 ### Sysroot artifact contract
 
@@ -255,8 +307,8 @@ It binds the build key, input bundle digest, exact release, commit, target,
 format, and tool versions to each crate artifact's name, byte count, and
 SHA-256. Sync independently checks each crate for the local public module
 root, target, format 61, and `includes_private=false`. Rustdoc item IDs
-are local to one JSON file. Phase 4 must resolve cross-crate references
-using verified crate identities and paths.
+are local to one JSON file. The projector resolves cross-crate references
+through the pinned crate identity, canonical path, and item kind.
 
 Source span filenames resolve through the reviewed inventory. Accept a
 repository-relative path or the deterministic `/work/run/workspace/`

@@ -83,13 +83,15 @@ GitHub Docs registration requires a reviewed manifest and an exact profile
 fingerprint. The approval owns the bounded manifest, including canonical
 routes, expected body digests, and Git blob origins. A certificate authorized
 for a different profile cannot claim the job. A migrator queues each
-sysroot validation explicitly against a reviewed generation, tag and profile.
-Successful validation stores a bounded summary on the job and discards the
-raw artifacts. The Markdown publication transaction and its receipts are
-reserved for projected documents.
+sysroot validation or publication explicitly against a reviewed generation,
+tag and profile. Validation stores a bounded summary on the job. Publication
+passes the same verified artifacts to the typed format 61 projector in Sync.
+The job mode is durable, and publication commits canonical Markdown and its
+receipt together. In both modes, Sync discards the raw artifacts.
 
 Migration `0010` preserves existing rows and digests and fences protocol 1
-leases. The Compose cutover drains active attempts and takes a verified
+leases. Migration `0011` adds the explicit publication mode and the bounded
+sysroot snapshot capacity. The Compose cutover drains active attempts and takes a verified
 backup before migrating. Match roles to the supported storage version and
 restore a matching pre-upgrade backup into fresh volumes for schema rollback.
 The read projection continues to enforce current approval and Git generation

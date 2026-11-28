@@ -26,7 +26,7 @@ import integration as phase0
 
 FIXTURE = ["docs-mcp-phase1-fixture"]
 ORACLE = "/phase1-oracle.json"
-CATALOG_VERSIONS = [str(version) for version in range(2, 11)]
+CATALOG_VERSIONS = [str(version) for version in range(2, 12)]
 RUN = phase0.run
 DOCKER = phase0.DOCKER
 

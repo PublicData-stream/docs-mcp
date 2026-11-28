@@ -52,7 +52,7 @@ Choose a unique local `tag` and build the current fixture images with
 Build the old roles from the last pre-rename source under the same unique
 local tag. The rehearsal uses the fixture Sync image to reach the synthetic
 upstream. Run from the repository root on the rootful Compose host.
-The rehearsal upgrades the populated schema 7 catalog to schema 10 and
+The rehearsal upgrades the populated schema 7 catalog to schema 11 and
 restores the verified schema 7 backup into fresh volumes for rollback.
 
 ```sh

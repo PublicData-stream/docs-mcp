@@ -42,7 +42,7 @@ SELECT coalesce(jsonb_agg(jsonb_build_array(repository_id, scope, generation_id,
     generation_id), '[]') FROM git_catalog.lock_keys
 """
 SQL = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "gh_docs"]
-SUPPORTED_SCHEMAS = (7, 8, 9, 10)
+SUPPORTED_SCHEMAS = (7, 8, 9, 10, 11)
 
 
 MARKDOWN_CATALOG = """
@@ -85,6 +85,12 @@ def read_catalog(connection):
         catalog["markdown_snapshots"] = markdown["snapshots"]
     if catalog["schema"] >= 10:
         catalog["builders"] = json.loads(query(connection, BUILDER_CATALOG))
+    if catalog["schema"] >= 11:
+        catalog["builders"]["sysroot_jobs_sha256"] = query(connection, """
+            SELECT encode(sha256(convert_to(coalesce(string_agg(to_jsonb(j)::text,
+                chr(10) ORDER BY job_id), ''), 'UTF8')), 'hex')
+            FROM git_catalog.markdown_jobs j WHERE sysroot_projection IS NOT NULL
+        """)
     return catalog
 
 def sha256(path):

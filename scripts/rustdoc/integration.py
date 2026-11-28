@@ -3,13 +3,15 @@
 import argparse
 from contextlib import contextmanager
 from gzip import GzipFile, compress
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from html import unescape
 import importlib.util
 import io
 from ipaddress import IPv4Network
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -62,6 +64,7 @@ GITHUB_ROUTE = "/en/get-started/article"
 GITHUB_TEXT = "자료 from a reusable"
 SYSROOT_SOURCE = "1c131a34-f352-44fd-923f-44c0f8a063fd"
 SYSROOT_VALIDATION_SOURCE = "e66fcaab-1565-4af6-bc3d-7d370bb75308"
+SYSROOT_PUBLICATION_SOURCE = "4b5295e8-c80c-48a9-8f2d-55a47b4398fb"
 SYSROOT_REAL_SOURCE = "2ddd353e-d4a2-49b8-adfa-c4757f94832e"
 SYSROOT_RELEASE = "1.100.1"
 SYSROOT_REF = f"refs/tags/{SYSROOT_RELEASE}"
@@ -511,7 +514,7 @@ def sysroot_review(repo, profile):
 
 
 def request_sysroot(stack, approval_path, source_id, repository, generation, commit, review,
-                    request_id=None, *, expected=0):
+                    request_id=None, *, expected=0, publish=False, grants=None):
     request_id = request_id or str(uuid.uuid4())
     review_body = canonical_json(review)
     (stack.root / SYSROOT_REVIEW).write_bytes(review_body)
@@ -519,18 +522,22 @@ def request_sysroot(stack, approval_path, source_id, repository, generation, com
         "source_id": source_id, "policy_version": 1,
         "reviewer": "Disposable qualification operator",
         "license_evidence": "Reviewed qualification inputs",
-        "notice": "Disposable Rust sysroot validation",
+        "notice": "Disposable Rust sysroot qualification",
+        "search": True,
         "input": {
             "kind": "rust_sysroot_rustdoc", "repository_id": repository, "reference": SYSROOT_REF,
             "commit_oid": commit, "release": SYSROOT_RELEASE, "target": TARGET, "api_scope": "public_std",
             "approved_generation": generation, "profile_sha256": review["profile_sha256"],
             "review_sha256": sha256(review_body).hexdigest(),
         },
-        "grants": [{"source_path_glob": "library/**/*.rs", "path_glob": "rust-sysroot/**/*.md"}],
+        "grants": grants if grants is not None else [
+            {"source_path_glob": "library/**", "path_glob": "rust-sysroot/**/*.md"},
+        ],
     }
     approval_path.write_bytes(canonical_json(approval))
     result = stack.compose(
-        "run", "--rm", "--no-deps", "migrate", "--validate-rust-sysroot", "--approval-file", phase2.APPROVAL,
+        "run", "--rm", "--no-deps", "migrate", "--publish-rust-sysroot" if publish else "--validate-rust-sysroot",
+        "--approval-file", phase2.APPROVAL,
         "--manifest-file", f"/{SYSROOT_REVIEW}", "--request-id", request_id, expected=expected,
     )
     if expected == 0:
@@ -562,6 +569,25 @@ def synthetic_artifacts(job, root, *, change=None):
             "external_crates": {}, "target": {"triple": TARGET, "target_features": []},
             "format_version": 61,
         }
+        seed = payload["index"]["0"]
+        if crate == "alloc":
+            payload["index"]["1"] = {
+                **seed, "id": 1, "name": "Synthetic", "docs": "Public fixture with Korean 한글 Markdown.",
+                "inner": {"struct": {"kind": "unit", "generics": {"params": [], "where_predicates": []},
+                                     "impls": []}},
+            }
+            seed["inner"]["module"]["items"] = [1]
+            payload["paths"]["1"] = {"crate_id": 0, "path": ["alloc", "Synthetic"], "kind": "struct"}
+        if crate == "std":
+            payload["external_crates"]["1"] = {
+                "name": "alloc", "html_root_url": f"https://doc.rust-lang.org/{SYSROOT_RELEASE}/", "path": "alloc.rlib",
+            }
+            payload["paths"]["2"] = {"crate_id": 1, "path": ["alloc", "Synthetic"], "kind": "struct"}
+            payload["index"]["1"] = {
+                **seed, "id": 1, "name": None, "docs": None,
+                "inner": {"use": {"source": "alloc::Synthetic", "name": "Fixture", "id": 2, "is_glob": False}},
+            }
+            seed["inner"]["module"]["items"] = [1]
         if crate == "std" and change:
             if change == "target":
                 payload["target"]["triple"] = "aarch64-unknown-linux-gnu"
@@ -571,6 +597,8 @@ def synthetic_artifacts(job, root, *, change=None):
                 payload["includes_private"] = True
             elif change == "wrong_root":
                 payload["index"]["0"]["name"] = "another_crate"
+            elif change == "divergence":
+                seed["docs"] = "Different reviewed output for the same build coordinates."
         path = root / f"{crate}.json"
         path.write_bytes(canonical_json(payload))
         body.append(path)
@@ -690,7 +718,75 @@ def qualify_sysroot_wire(stack, upstream, approval_path, wire, config, unrelated
             assert read_header(pipe)["status"] == "rejected"
         eventually(lambda: status(job_id).startswith("cancelled|"))
         check_sysroot_invisible(stack, wire, source_id)
+        # A narrow publication allows the std root, while its alias cannot
+        # smuggle the alloc definition through a std-only source grant.
+        denied_source = str(uuid.uuid4())
+        grants = [{"source_path_glob": "library/std/**", "path_glob": "rust-sysroot/**/*.md"}]
+        denied_id, _ = request_sysroot(stack, approval_path, denied_source, repo, generation, commit,
+                                       review, publish=True, grants=grants)
+        job, _ = lease(root, denied_id)
+        command, body = synthetic_artifacts(job, root)
+        assert rpc(config, tls, command, outgoing=body, sysroot=True)["status"] == "accepted"
+        denied = source(wire, denied_source)
+        assert denied and paths(wire, denied) == ["rust-sysroot/std/index.md"]
+        denied_root = {"document": {"source": denied, "path": phase5.encoded("rust-sysroot/std/index.md")}}
+        assert "Fixture" not in wire.call("markdown.read", denied_root)["data"]
+        stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", denied_source)
+        wire.call("markdown.read", denied_root, error="object_unavailable")
+
+        publication = SYSROOT_PUBLICATION_SOURCE
+        publication_job, _ = request_sysroot(stack, approval_path, publication, repo, generation, commit,
+                                             review, publish=True)
+        request_sysroot(stack, approval_path, publication, repo, generation, commit, review,
+                        request_id=publication_job, publish=True)
+        _, wrong_mode = request_sysroot(stack, approval_path, publication, repo, generation, commit,
+                                        review, request_id=publication_job, expected=None)
+        assert wrong_mode.returncode
+        job, _ = lease(root, publication_job)
+        command, body = synthetic_artifacts(job, root)
+        assert rpc(config, tls, command, outgoing=body, sysroot=True)["status"] == "accepted"
+        status_row = sysroot_status(stack, publication, publication_job)
+        assert status_row["reason"] == "sysroot_markdown_published", status_row
+        assert status_row["sysroot_projection"]["receipt"]["coverage"]["documents"] == 2
+        selected = source(wire, publication)
+        assert selected and paths(wire, selected) == [
+            "rust-sysroot/std/index.md", "rust-sysroot/std/struct.Fixture.md",
+        ]
+        for change, expected_reason in [("format", "sysroot_unsupported_format"),
+                                        ("divergence", "sysroot_projection_nondeterministic")]:
+            next_job, _ = request_sysroot(stack, approval_path, publication, repo, generation, commit, review,
+                                          publish=True)
+            job, _ = lease(root, next_job)
+            command, body = synthetic_artifacts(job, root, change=change)
+            assert rpc(config, tls, command, outgoing=body, sysroot=True)["status"] == "rejected"
+            assert status(next_job) == "failed|" + expected_reason
+            assert source(wire, publication) == selected
+        assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_build_receipts "
+                                 f"WHERE source_id = '{publication}'") == "1"
+        race_source = str(uuid.uuid4())
+        race_job, _ = request_sysroot(stack, approval_path, race_source, repo, generation, commit,
+                                      review, publish=True)
+        job, _ = lease(root, race_job)
+        command, body = synthetic_artifacts(job, root)
+        with socket.create_connection((config.host, config.port), timeout=10) as tcp, \
+                tls.wrap_socket(tcp, server_hostname=config.server_name) as peer, peer.makefile("rwb") as pipe:
+            write_header(pipe, {"version": PROTOCOL, "request": command})
+            pipe.write(body[0].read_bytes())
+            pipe.flush()
+            stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", race_source)
+            for artifact in body[1:]:
+                pipe.write(artifact.read_bytes())
+            pipe.flush()
+            assert read_header(pipe)["status"] == "rejected"
+        eventually(lambda: status(race_job).startswith("cancelled|"))
+        check_sysroot_invisible(stack, wire, race_source)
     print("Verified validation-only sysroot multi-file completion, rejection, and revocation", flush=True)
+    print("Verified explicit sysroot publication, paired grants, idempotent admission, and atomic failure", flush=True)
+
+
+def paths(wire, selector):
+    return [entry["document"]["path"]["value"] for entry in
+            wire.call("markdown.find", {"sources": [selector]})["entries"]]
 
 
 def sysroot_status(stack, source_id, job_id):
@@ -735,7 +831,7 @@ def seed_release_revision(stack, repository, generation, upstream):
           flush=True)
 
 
-def qualify_real_sysroot(tag, builder_image, image, rust, backtrace, *, rollback_tag=None):
+def qualify_real_sysroot(tag, builder_image, image, rust, backtrace, oracle):
     profile = builder_profile(image, "rust_sysroot_rustdoc", SYSROOT_IMPLEMENTATION, SYSROOT_TOOLCHAIN)
 
     def configure(stack, override):
@@ -780,51 +876,114 @@ def qualify_real_sysroot(tag, builder_image, image, rust, backtrace, *, rollback
         wire = phase5.Wire(stack)
         wire.validate_registry()
         review = json.loads((stack.root / SYSROOT_REVIEW).read_bytes())
-        summaries = []
+        receipts = []
         with supervisor(stack, image, preflight="sysroot-real", runtime_profile=SYSROOT_RUNTIME) as build:
             for _ in range(2):
                 job_id, _ = request_sysroot(stack, approval_path, SYSROOT_REAL_SOURCE, repo, generation,
-                                            RUST_COMMIT, review)
+                                            RUST_COMMIT, review, publish=True)
+                started = time.monotonic()
                 build("sysroot-real", "--once")
+                elapsed = time.monotonic() - started
                 job = sysroot_status(stack, SYSROOT_REAL_SOURCE, job_id)
-                assert (job["state"], job["reason"]) == ("succeeded", "sysroot_artifacts_verified"), job
-                summary = job["sysroot_validation"]
+                assert (job["state"], job["reason"]) == ("succeeded", "sysroot_markdown_published"), job
+                receipt = job["sysroot_projection"]
+                summary = receipt["receipt"]["artifacts"]
+                coverage = receipt["receipt"]["coverage"]
                 assert [item["crate"] for item in summary["crates"]] == list(SYSROOT_CRATES)
                 assert summary["format"] == 61 and summary["target"] == TARGET
-                print(json.dumps({"release": RUST_COMMIT, "profile": profile, "verification": summary}), flush=True)
-                summaries.append(summary)
-                check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
+                assert coverage["required_before_grants"] == coverage["required_published"] == 9, coverage
+                peak = stack.exec("sync", "cat", "/sys/fs/cgroup/memory.peak", expected=None)
+                print(json.dumps({
+                    "release": RUST_COMMIT, "profile": profile, "end_to_end_seconds": round(elapsed, 3),
+                    "sync_memory_peak_bytes": int(peak.stdout.strip()) if peak.returncode == 0 else None,
+                    **receipt,
+                }), flush=True)
+                selected = source(wire, SYSROOT_REAL_SOURCE)
+                assert selected["snapshot_digest"] == receipt["snapshot_digest"]
+                receipts.append((receipt, qualify_sysroot_pages(wire, selected, oracle)))
+        assert receipts[0][0]["snapshot_digest"] == receipts[1][0]["snapshot_digest"]
+        assert receipts[0][1] == receipts[1][1], "exact locators or Markdown changed"
+        assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_snapshots WHERE source_id = '{SYSROOT_REAL_SOURCE}'") == "1"
+        assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_build_receipts WHERE source_id = '{SYSROOT_REAL_SOURCE}'") == "2"
         stack.compose("run", "--rm", "--no-deps", "migrate", "--revoke-markdown-source", "--source", SYSROOT_REAL_SOURCE)
-        check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
-        if summaries[0]["crates"] == summaries[1]["crates"]:
+        assert source(wire, SYSROOT_REAL_SOURCE) is None
+        wire.call("markdown.read", receipts[0][1][0][0], error="object_unavailable")
+        if receipts[0][0]["receipt"]["artifacts"]["crates"] == receipts[1][0]["receipt"]["artifacts"]["crates"]:
             print("Two fresh builds produced identical verified raw sysroot crate JSON", flush=True)
         else:
             print("Raw sysroot artifact digests differed across fresh builds", flush=True)
-        if rollback_tag:
-            check_sysroot_rollback(stack, override, rollback_tag)
+        print("Verified repeat sysroot publication, matching exact locators and revocation", flush=True)
 
 
-def check_sysroot_rollback(stack, override, tag):
-    assert phase2.sql(stack, "SELECT count(*) FROM git_catalog.markdown_jobs WHERE state IN ('queued', 'running')") == "0"
-    settings = json.loads(override.read_text())
-    for role in ("sync", "serve"):
-        settings["services"][role]["image"] = f"docs-mcp-{role}:{tag}"
-    settings["services"]["sync"]["environment"].update({
-        "DOCS_MCP_RUSTDOC_ENABLED": "0", "DOCS_MCP_RUSTDOC_RUNNER_BIND": "",
-    })
-    stack.compose("stop", "serve", "sync")
-    override.write_text(json.dumps(settings))
-    stack.compose("up", "--detach", "--no-deps", "--no-build", "--pull", "never", "sync", "serve", timeout=90)
-    for role in ("sync", "serve"):
-        eventually(lambda: stack.exec(role, "wget", "-T", "2", "-qO", "/dev/null",
-                                      "http://127.0.0.1:8081/healthz", expected=None).returncode == 0)
-    wire = phase5.Wire(stack)
-    wire.validate_registry()
-    check_sysroot_invisible(stack, wire, SYSROOT_REAL_SOURCE)
-    assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "10"
-    assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_jobs WHERE source_id = '{SYSROOT_REAL_SOURCE}' "
-                             "AND state = 'succeeded' AND reason = 'sysroot_artifacts_verified'") == "2"
-    print("Schema 10 rollback preserved drained validation status and MCP invisibility", flush=True)
+SYSROOT_ORACLE_PAGES = {
+    "vec/struct.Vec": ("alloc", "pub struct Vec", "Contiguous", "id=\"method.push\""),
+    "string/struct.String": ("alloc", "pub struct String", "UTF-8", "id=\"method.push_str\""),
+    "boxed/struct.Box": ("alloc", "pub struct Box", "heap", "id=\"method.new\""),
+    "option/enum.Option": ("core", "pub enum Option", "Some", "id=\"variant.Some\""),
+    "result/enum.Result": ("core", "pub enum Result", "Ok", "id=\"variant.Ok\""),
+    "iter/trait.Iterator": ("core", "pub trait Iterator", "Iterator::Item", "id=\"associatedtype.Item\""),
+    "sync/struct.Arc": ("alloc", "pub struct Arc", "reference", "id=\"method.clone\""),
+    "fs/struct.File": ("std", "pub struct File", "filesystem", "id=\"method.open\""),
+}
+
+
+def read_sysroot_oracle(archive):
+    with archive.open("rb") as file:
+        assert file_digest(file, "sha256").hexdigest() == \
+            "c6ad763d795e1d6ad98c824e33380e5e334d541dc05746da1ca9292826de7f91"
+    pages = {}
+    prefix = f"rust-docs-{SYSROOT_RELEASE}-{TARGET}/rust-docs/share/doc/rust/html/std/"
+    with tarfile.open(archive, "r|xz") as browser:
+        for entry in browser:
+            relative = entry.name.removeprefix(prefix).removesuffix(".html")
+            if entry.name.startswith(prefix) and relative in SYSROOT_ORACLE_PAGES:
+                assert entry.isfile() and entry.size < 4 * 1024**2
+                pages[relative] = browser.extractfile(entry).read().decode()
+                if len(pages) == len(SYSROOT_ORACLE_PAGES):
+                    break
+    assert pages.keys() == SYSROOT_ORACLE_PAGES.keys()
+    return pages
+
+
+def qualify_sysroot_pages(wire, selected, oracle):
+    output = []
+    for path, (crate, declaration, marker, anchor) in SYSROOT_ORACLE_PAGES.items():
+        assert anchor in oracle[path], (path, anchor)
+        rendered_path = f"rust-sysroot/std/{path}.md"
+        filters = {"sources": [selected], "path_glob": phase5.encoded(rendered_path)}
+        match, = wire.call("markdown.find", filters)["entries"]
+        assert match["document"]["path"]["value"] == rendered_path
+        request = {"document": match["document"]}
+        result = wire.call("markdown.read", request)
+        assert declaration in result["data"], (path, result["data"][:900])
+        assert marker.lower() in result["data"].lower(), (path, marker)
+        assert result["source_path"]["value"].startswith(f"library/{crate}/")
+        assert any(origin["path"].startswith(f"library/{crate}/") for origin in result["origins"])
+        output.append((request, result))
+    path = "rust-sysroot/std/vec/struct.Vec/fn.push.md"
+    request = {"document": {"source": selected, "path": phase5.encoded(path)}}
+    result = wire.call("markdown.read", request)
+    assert "pub const fn push(&mut self, value: T)" in result["data"]
+    assert "Const stability: unstable" in result["data"]
+    assert "Appends an element to the back" in result["data"]
+    vec_html = oracle["vec/struct.Vec"].split('id="method.push"', 1)[1][:900]
+    excerpt = unescape(re.sub(r"<[^>]+>", "", vec_html))
+    assert "pub fn push(&mut self, value: T)" in excerpt, excerpt
+    assert "const: unstable" in excerpt and "Appends an element to the back" in excerpt
+    assert "fn.push.md" in output[0][1]["data"]
+    assert "impl.Clone~" in output[0][1]["data"]
+    assert "impl-Clone-for-Vec" in oracle["vec/struct.Vec"]
+    filters = {"sources": [selected], "path_glob": phase5.encoded(path),
+               "pattern": "Appends an element to the back"}
+    assert len(wire.call("markdown.search", filters)["matches"]) == 1
+    output.append((request, result))
+    iterator_item = {"document": {"source": selected,
+        "path": phase5.encoded("rust-sysroot/std/iter/trait.Iterator/associatedtype.Item.md")}}
+    associated = wire.call("markdown.read", iterator_item)
+    assert "type Item;" in associated["data"]
+    assert "The type of the elements being iterated over" in associated["data"]
+    output.append((iterator_item, associated))
+    return output
 
 
 def qualify_github(stack, upstream, approval_path, wire, config, build, repo, generation, profile):
@@ -939,7 +1098,7 @@ def configure_builders(stack, override, tag, builder_image, profiles, review_fil
     certificates(stack, builder_image, profiles, fixture_profiles=fixture_profiles)
 
 
-def transcript(tag, builder_image, github_image, backup_path, rollback_path):
+def transcript(tag, builder_image, github_image, backup_path, rollback_path, schema10_path):
     real_github_profile = (builder_profile(github_image, "github_docs", GITHUB_DOCS_IMPLEMENTATION,
                                           GITHUB_DOCS_TOOLCHAIN) if github_image else None)
     sysroot_profile = builder_profile(builder_image, "rust_sysroot_rustdoc", SYSROOT_IMPLEMENTATION, SYSROOT_TOOLCHAIN)
@@ -990,8 +1149,8 @@ def transcript(tag, builder_image, github_image, backup_path, rollback_path):
                   'running',2,clock_timestamp() + interval '15 minutes')
         """)
 
-        stack.one_shot("migrate")
-        stack.one_shot("migrate")
+        builders_ddl = (ROOT / "migrations/0010_builders.sql").read_text()
+        phase2.sql(stack, f"SET ROLE gh_docs_migrate; {builders_ddl} RESET ROLE;")
         assert phase2.sql(stack, f"""
             SELECT state,attempts,reason,(lease_until IS NULL)::text
             FROM git_catalog.markdown_jobs WHERE job_id = '{old_job}'
@@ -1000,11 +1159,15 @@ def transcript(tag, builder_image, github_image, backup_path, rollback_path):
             DELETE FROM git_catalog.markdown_jobs WHERE job_id = '{old_job}';
             DELETE FROM git_catalog.markdown_approvals WHERE source_id = '{GIT_SOURCE}'
         """)
+        schema10_digest = phase8.backup.backup(project, project.store(), schema10_path)["manifest_sha256"]
+        assert phase8.backup.verify(schema10_path, schema10_digest)["catalog"]["schema"] == 10
+        stack.one_shot("migrate")
+        stack.one_shot("migrate")
         stack.compose("start", "serve", "sync", "feed", "proxy")
         eventually(lambda: stack.exec("sync", "wget", "-T", "2", "-qO", "/dev/null",
                                       "http://127.0.0.1:8081/healthz", expected=None).returncode == 0)
         assert wire.resolve(repo, tip, generation) == context
-        assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "10"
+        assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "11"
         assert phase2.sql(stack, """
             SELECT has_table_privilege('gh_docs_serve','git_catalog.markdown_documents','SELECT'),
                 has_table_privilege('gh_docs_serve','git_catalog.readable_markdown_documents','UPDATE'),
@@ -1180,18 +1343,21 @@ def transcript(tag, builder_image, github_image, backup_path, rollback_path):
         print("Synthetic Rustdoc scheduling, TLS, publication, dual globs, search, refresh and revocation passed", flush=True)
         doc = {"document": {"source": local, "path": phase5.encoded(DOC_PATH)}}
         expected = wire.call("markdown.read", doc)
+        projected = source(wire, SYSROOT_PUBLICATION_SOURCE)
+        sysroot_request = {"document": {"source": projected, "path": phase5.encoded("rust-sysroot/std/struct.Fixture.md")}}
+        sysroot_expected = wire.call("markdown.read", sysroot_request)
         stack.compose("stop", "proxy", "feed", "sync", "serve")
         project_name = stack.compose_command[stack.compose_command.index("-p") + 1]
         project = phase8.backup.Project(project_name, [ROOT / "compose.yml", stack.root / "phase2.json"], stack.context)
         backup = phase8.backup.backup(project, project.store(), backup_path)
         digest = backup["manifest_sha256"]
         record = phase8.backup.verify(backup_path, digest)["catalog"]
-        assert record["schema"] == 10 and any(snapshot["source_id"] == GIT_SOURCE
+        assert record["schema"] == 11 and any(snapshot["source_id"] == GIT_SOURCE
                                              for snapshot in record["markdown_snapshots"])
-    return digest, doc, expected, legacy, rollback_digest, github_snapshot
+    return digest, doc, expected, legacy, rollback_digest, github_snapshot, schema10_digest, (sysroot_request, sysroot_expected)
 
 
-def restore(tag, backup_path, digest, request, expected, legacy, github_snapshot):
+def restore(tag, backup_path, digest, request, expected, legacy, github_snapshot, sysroot_snapshot):
     refs = {role: f"docs-mcp-{role}:{tag}" for role in ("serve", "sync", "feed", "postgres")}
     with phase8.release_stack(tag, refs) as (stack, project, _):
         phase8.backup.restore(project, project.store(), backup_path, digest)
@@ -1201,6 +1367,8 @@ def restore(tag, backup_path, digest, request, expected, legacy, github_snapshot
         assert wire.call("markdown.read", request) == expected
         assert source(wire, HOSTED_SOURCE) is None
         assert wire.call("markdown.read", legacy)["data"] == "historical α Markdown"
+        sysroot_request, sysroot_expected = sysroot_snapshot
+        assert wire.call("markdown.read", sysroot_request) == sysroot_expected
         assert source(wire, GITHUB_SOURCE) and source(wire, SYSROOT_SOURCE)
         check_sysroot_invisible(stack, wire, SYSROOT_VALIDATION_SOURCE)
         assert phase2.sql(stack, f"SELECT count(*) FROM git_catalog.markdown_jobs "
@@ -1211,22 +1379,22 @@ def restore(tag, backup_path, digest, request, expected, legacy, github_snapshot
             assert wire.call("markdown.read", github_request) == github_expected
             assert artifact_sha256(stack, GITHUB_REAL_SOURCE) == github_artifact
             assert source(wire, GITHUB_REVOKED_SOURCE) is None
-    print("Independent schema 10 restore verified legacy and generated Markdown", flush=True)
+    print("Independent schema 11 restore verified legacy and generated Markdown", flush=True)
 
 
-def rollback(tag, legacy_tag, backup, digest, legacy):
+def rollback(tag, legacy_tag, backup, digest, legacy, version):
     refs = {role: f"docs-mcp-{role}:{legacy_tag}" for role in ("serve", "sync", "feed")}
     refs["postgres"] = f"docs-mcp-postgres:{tag}"
     with phase8.release_stack(tag, refs) as (stack, project, _):
         phase8.backup.restore(project, project.store(), backup, digest)
         phase8.open_stack(stack)
         wire = phase5.Wire(stack)
-        assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "9"
+        assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == str(version)
         registry = wire.send("tools/list", {})["result"]["tools"]
         assert registry == json.loads(stack.exec("serve", "docs-mcp-serve", "--tool-schemas").stdout)
         wire.tools = {tool["name"]: tool for tool in registry}
         assert wire.call("markdown.read", legacy)["data"] == "historical α Markdown"
-    print("Verified schema 9 rollback against the matching baseline binaries", flush=True)
+    print(f"Verified schema {version} rollback against the matching baseline binaries", flush=True)
 
 
 if __name__ == "__main__":
@@ -1237,21 +1405,28 @@ if __name__ == "__main__":
     parser.add_argument("--sysroot-image", help="local Rust 1.100.1 sysroot image digest reference")
     parser.add_argument("--rust-release-repository", type=Path, help="reviewed bare Rust release clone")
     parser.add_argument("--rust-backtrace-repository", type=Path, help="reviewed bare backtrace clone")
+    parser.add_argument("--rust-html-oracle", type=Path, help="pinned Rust 1.100.1 HTML archive")
     parser.add_argument("--sysroot-only", action="store_true", help="run only the two real release attempts")
     parser.add_argument("--sysroot-rollback-tag", help="prior schema 10 Sync and Serve image tag")
     parser.add_argument("--legacy-tag")
     args = parser.parse_args()
-    release_inputs = (args.sysroot_image, args.rust_release_repository, args.rust_backtrace_repository)
-    if (args.sysroot_only or args.sysroot_rollback_tag or any(release_inputs)) and not all(release_inputs):
-        parser.error("real sysroot qualification requires the image, release repository and backtrace repository")
+    release_inputs = (args.sysroot_image, args.rust_release_repository, args.rust_backtrace_repository,
+                      args.rust_html_oracle)
+    if (args.sysroot_only or any(release_inputs)) and not all(release_inputs):
+        parser.error("real sysroot qualification requires the image, release repository, backtrace repository and HTML oracle")
+    if args.sysroot_only and (args.sysroot_rollback_tag or args.legacy_tag):
+        parser.error("rollback rehearsals require the synthetic backup and restore run")
     if not args.sysroot_only:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="docs-mcp-rustdoc-restore-") as tmp:
             backup = Path(tmp) / "backup"
             baseline = Path(tmp) / "baseline"
-            digest, request, expected, legacy, baseline_digest, github_snapshot = transcript(
-                args.image_tag, args.builder_image, args.github_docs_image, backup, baseline)
-            restore(args.image_tag, backup, digest, request, expected, legacy, github_snapshot)
+            schema10 = Path(tmp) / "schema10"
+            digest, request, expected, legacy, baseline_digest, github_snapshot, schema10_digest, sysroot_snapshot = transcript(
+                args.image_tag, args.builder_image, args.github_docs_image, backup, baseline, schema10)
+            restore(args.image_tag, backup, digest, request, expected, legacy, github_snapshot, sysroot_snapshot)
             if args.legacy_tag:
-                rollback(args.image_tag, args.legacy_tag, baseline, baseline_digest, legacy)
+                rollback(args.image_tag, args.legacy_tag, baseline, baseline_digest, legacy, 9)
+            if args.sysroot_rollback_tag:
+                rollback(args.image_tag, args.sysroot_rollback_tag, schema10, schema10_digest, legacy, 10)
     if all(release_inputs):
-        qualify_real_sysroot(args.image_tag, args.builder_image, *release_inputs, rollback_tag=args.sysroot_rollback_tag)
+        qualify_real_sysroot(args.image_tag, args.builder_image, *release_inputs[:-1], read_sysroot_oracle(args.rust_html_oracle))

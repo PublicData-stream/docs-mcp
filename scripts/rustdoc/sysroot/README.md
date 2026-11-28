@@ -66,6 +66,8 @@ python3 -B x.py --jobs 12 doc --stage 0 --target x86_64-unknown-linux-gnu \
 ```
 
 The adapter collects the three JSON files and `sysroot-manifest.json`.
-Sync validates and records their metadata. Refer to the
+Sync validates and records their metadata. An explicit publication request
+projects the verified artifacts into Markdown under the reviewed grants.
+Refer to the
 [implementation status](../../../docs/implementation-status.md) for
 observed build qualification.

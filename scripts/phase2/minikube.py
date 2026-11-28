@@ -117,6 +117,47 @@ def github_docs_fixture(repository, commit):
     return seed, probes
 
 
+def sysroot_fixture_with_read_probes(repository, commit):
+    source = "0751c90c-6125-4b19-9bcf-252f9999f09c"
+    digest = "e" * 64
+    path = "rust-sysroot/std/vec/struct.Vec/fn.push.md"
+    primary = "library/alloc/src/vec/mod.rs"
+    alias = "library/std/src/lib.rs"
+    reference = "refs/tags/1.100.1"
+    body = "Synthetic sysroot projected method"
+    origins = json.dumps([{"kind": "repository", "path": origin, "line": 1} for origin in (primary, alias)])
+    approval = json.dumps({
+        "input": {"kind": "rust_sysroot_rustdoc", "repository_id": repository, "reference": reference,
+                  "commit_oid": commit, "release": "1.100.1", "target": "x86_64-unknown-linux-gnu",
+                  "api_scope": "public_std"},
+        "notice": "Synthetic sysroot", "search": True,
+    })
+    seed = f"""
+        INSERT INTO git_catalog.markdown_approvals (source_id,policy_version,repository_id,ref_name,policy)
+        VALUES ('{source}',1,'{repository}',convert_to('{reference}','UTF8'),'{approval}');
+        INSERT INTO git_catalog.markdown_snapshots (source_id,digest,artifact_digest,policy_version,repository_id,
+            generation_id,commit_oid,git_policy_version,byte_count,source_kind)
+        VALUES ('{source}','{digest}','{digest}',1,'{repository}',0,decode('{commit}','hex'),1,
+            33554433,'rust_sysroot_rustdoc');
+        INSERT INTO git_catalog.markdown_documents (source_id,digest,path,source_path,item,kind,line,markdown,
+            source_kind,origins)
+        VALUES ('{source}','{digest}','{path}','{primary}','std::vec::Vec::push','fn',1,
+            convert_to('{body}','UTF8'),'rust_sysroot_rustdoc','{origins}');
+    """
+    selector = {"kind": "rust_sysroot_rustdoc", "source_id": source, "snapshot_digest": digest,
+                "context": {"repository_id": repository, "generation_id": "0",
+                            "object_format": "sha256", "commit_oid": commit}}
+    document = {"source": selector, "path": {"encoding": "utf8", "value": path}}
+    filters = {"sources": [selector], "path_glob": document["path"]}
+    return seed, [
+        ("markdown.sources", {}, source, False),
+        ("markdown.find", filters, path, False),
+        ("markdown.read", {"document": document}, primary, False),
+        ("markdown.read", {"document": document}, alias, False),
+        ("markdown.search", {**filters, "pattern": body}, '"returned_count":1', False),
+    ]
+
+
 def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire=False, markdown_catalog=False):
     fixture = root / "fixture"
     if wire:
@@ -198,7 +239,7 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
             DROP VIEW {catalog}.readable_markdown_documents, {catalog}.readable_markdown_snapshots;
             DROP TABLE {catalog}.markdown_build_receipts, {catalog}.markdown_documents,
                        {catalog}.markdown_snapshots, {catalog}.markdown_jobs, {catalog}.markdown_approvals;
-            DELETE FROM {catalog}.migrations WHERE version IN (9,10);
+            DELETE FROM {catalog}.migrations WHERE version IN (9,10,11);
             SET ROLE gh_docs_migrate;
         """ + (ROOT / "migrations/0009_markdown.sql").read_text() + f"""
             RESET ROLE;
@@ -220,10 +261,12 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
         ])
         github_seed, github_probes = github_docs_fixture(
             REPOS["sha256"][0], json.loads((fixture / "sha256-oracle.json").read_text())["glob"]["head"])
-        objects[-1]["data"]["github-docs-seed.sql"] = github_seed
-        init.append(container("github-docs-seed", postgres, 70, ["/bin/sh", "-ec",
+        sysroot_seed, sysroot_probes = sysroot_fixture_with_read_probes(
+            REPOS["sha256"][0], json.loads((fixture / "sha256-oracle.json").read_text())["glob"]["head"])
+        objects[-1]["data"]["generated-markdown-seed.sql"] = github_seed + sysroot_seed
+        init.append(container("generated-markdown-seed", postgres, 70, ["/bin/sh", "-ec",
             'PGPASSWORD="$(cat /run/secrets/admin-password)" psql -X -v ON_ERROR_STOP=1 '
-            '-h 127.0.0.1 -U postgres -d gh_docs -f /fixtures/github-docs-seed.sql'],
+            '-h 127.0.0.1 -U postgres -d gh_docs -f /fixtures/generated-markdown-seed.sql'],
             [mount("postgres-auth", "/run/secrets", True), mount("configuration", "/fixtures", True)]))
 
     commands = ["docs-mcp-phase2-fixture --confinement-probe", *[
@@ -293,9 +336,11 @@ def resources(root, sync, upstream, postgres, serve=None, *, explore=False, wire
                     ("markdown.read", {"document": document}, data, False),
                     ("markdown.search", {"sources": [selector], "pattern": data}, '"returned_count":1', False),
                 ]))
-                serve_command.append("echo 'Migrated schema 9 Markdown served from schema 10'")
+                serve_command.append("echo 'Migrated schema 9 Markdown served from schema 11'")
                 serve_command.extend(tool_probes(github_probes))
                 serve_command.append("echo 'Generated GitHub Docs catalog served with provenance and attribution'")
+                serve_command.extend(tool_probes(sysroot_probes))
+                serve_command.append("echo 'Generated Rust sysroot catalog served with definition and alias provenance'")
             serve_env.update(MCP_BIND="127.0.0.1:8080", MCP_HOST="127.0.0.1:8080",
                              MCP_ORIGIN="http://127.0.0.1:8080", HEALTH_BIND="127.0.0.1:8081")
             serve_command[0:0] = [
@@ -406,7 +451,8 @@ def smoke(args, serve=None, *, explore=False, wire=False, control=None, extra_lo
         if control:
             images.append(args.feed_image)
         execute([*docker, "image", "inspect", "--format", "{{.Id}}", *images])
-        execute([*docker, "image", "save", "-o", bundle, *images], timeout=150)
+        with bundle.open("xb") as archive:
+            execute([*docker, "image", "save", *images], stdout=archive, timeout=150)
         manifest = root / "job.json"
         if control:
             manifest.write_text(json.dumps(control(root, args)))
@@ -428,7 +474,7 @@ def smoke(args, serve=None, *, explore=False, wire=False, control=None, extra_lo
             execute([*scope, "describe", "pod", "-l", "job-name=private-fetch"], check=False)
             diagnostic = ("unpack", "postgres", "upstream", "registration")
             if getattr(args, "markdown_catalog", False):
-                diagnostic += ("markdown-seed", "markdown-migrate", "github-docs-seed")
+                diagnostic += ("markdown-seed", "markdown-migrate", "generated-markdown-seed")
             if control:
                 diagnostic += ("schedule", "serve", "sync", "feed")
             for name in (*diagnostic, *extra_logs):
