@@ -1,0 +1,23 @@
+{
+  "source_id": "a9160834-fb5c-4a59-b8c5-8db214decdc2",
+  "policy_version": 1,
+  "reviewer": "Disposable qualification operator",
+  "license_evidence": "Reviewed qualification inputs",
+  "notice": "Disposable Rust sysroot qualification",
+  "search": true,
+  "input": {
+    "kind": "rust_sysroot_rustdoc",
+    "repository_id": "11111111-2222-4333-8444-000000000001",
+    "reference": "refs/tags/1.100.1",
+    "release": "1.100.1",
+    "commit_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "x86_64-unknown-linux-gnu",
+    "api_scope": "public_std",
+    "approved_generation": 1,
+    "profile_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "review_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "grants": [
+    {"source_path_glob": "library/**", "path_glob": "rust-sysroot/**/*.md"}
+  ]
+}

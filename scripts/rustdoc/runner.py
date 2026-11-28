@@ -31,6 +31,7 @@ PROTOCOL = 2
 HEX = re.compile(r"[a-f0-9]{64}")
 IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]+@sha256:([a-f0-9]{64})")
 LABEL = "org.docs-mcp.builder-installation"
+SYNTHETIC_IMAGE = "org.docs-mcp.synthetic"
 ENTRYPOINT = ["/usr/local/bin/python3", "-EsB", "/opt/builder/workload.py"]
 
 
@@ -171,6 +172,7 @@ class Docker:
         self.runtime = profile.runtime
         self.limits = profile.limits
         self.diagnostics = config.fixture_diagnostics
+        self.fixture = config.fixture
         match = IMAGE.fullmatch(self.image)
         if not match or match.group(1) != profile.image_digest:
             raise ValueError("builder image must match the configured OCI digest")
@@ -195,10 +197,12 @@ class Docker:
             raise ValueError("wrong Docker daemon or required runtime controls unavailable")
         [image] = json.loads(self.call("image", "inspect", self.image))
         image_config = image["Config"]
+        labels = image_config["Labels"] or {}
         if (self.image not in image["RepoDigests"] or image["Architecture"] != "amd64"
                 or image_config["User"] != "12001:12001" or image_config.get("Volumes")
                 or image_config["Entrypoint"] != ENTRYPOINT
-                or image_config["Labels"].get("org.docs-mcp.provision-manifest") != self.provision_manifest
+                or labels.get("org.docs-mcp.provision-manifest") != self.provision_manifest
+                or (SYNTHETIC_IMAGE in labels and not self.fixture)
                 or image_config.get("Cmd")):
             raise ValueError("builder image is not the reviewed non-root workload image")
 

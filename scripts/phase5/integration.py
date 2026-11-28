@@ -142,7 +142,7 @@ def migration_and_legacy(wire, config, endpoint):
     assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "5"
     stack.one_shot("migrate")
     stack.one_shot("migrate")
-    assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "10"
+    assert phase2.sql(stack, "SELECT max(version) FROM git_catalog.migrations") == "11"
     assert wire.call("repository.info", {"repository_id": repo}) == before
     assert phase2.sql(stack, """SELECT has_table_privilege('gh_docs_serve',
         'git_catalog.exploration_generations', 'SELECT'),

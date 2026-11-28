@@ -1,0 +1,26 @@
+{
+  "source_id": "86345ab3-63f7-47b9-bb25-c124f9c1abc5",
+  "policy_version": 1,
+  "reviewer": "Fixture operator",
+  "license_evidence": "Operator-owned fixture",
+  "notice": "Review fixture owner. Synthetic rendered article.",
+  "search": true,
+  "input": {
+    "kind": "github_docs",
+    "repository_id": "11111111-2222-4333-8444-000000000001",
+    "reference": "refs/heads/approved/github-docs",
+    "commit_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "approved_generation": 1,
+    "locale": "en",
+    "product": "free-pro-team",
+    "version": "git-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "page_families": ["get-started-articles"],
+    "profile_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "review_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "grants": [
+    {"source_path_glob": "content/get-started/article.md", "path_glob": "github-docs/en/free-pro-team/git-*/get-started/article.md"},
+    {"source_path_glob": "data/reusables/fixture/intro.md", "path_glob": "github-docs/en/free-pro-team/git-*/get-started/article.md"},
+    {"source_path_glob": "data/ui.yml", "path_glob": "github-docs/en/free-pro-team/git-*/get-started/article.md"}
+  ]
+}
