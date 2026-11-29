@@ -394,14 +394,16 @@ class ProxyInventoryTests(unittest.TestCase):
         index = "a" * 64
         native = "b" * 64
         other = "c" * 64
-        ref = f"ghcr.io/oxibelt/oxibelt-dataplane-strict:0.10.0-alpine-musl@sha256:{index}"
-        workflow = "https://github.com/OxiBelt/OxiBelt/.github/workflows/release-image-arch.yml@refs/tags/0.10.0"
+        version = f"0.11.0-build.{audit.OXIBELT_REVISION[:8]}"
+        source_ref = f"refs/tags/{version}"
+        ref = f"ghcr.io/oxibelt/oxibelt-dataplane-strict:{version}-alpine-musl@sha256:{index}"
+        workflow = f"https://github.com/OxiBelt/OxiBelt/.github/workflows/release-image-arch.yml@{source_ref}"
         manifest = {"manifests": [{"platform": {"os": "linux", "architecture": "amd64"},
                                    "digest": f"sha256:{native}"}]}
 
         def verified(*args, stdout, timeout):
             self.assertIn(audit.OXIBELT_REVISION, args)
-            self.assertIn("refs/tags/0.10.0", args)
+            self.assertIn(source_ref, args)
             is_index = args[3] == f"oci://{ref}"
             subject = index if is_index else sbom_subject
             signer = workflow if is_index else sbom_signer
@@ -422,6 +424,29 @@ class ProxyInventoryTests(unittest.TestCase):
             for sbom_subject, sbom_signer in ((other, workflow), (native, workflow.replace("release-image-arch", "ci"))):
                 with self.subTest(digest=sbom_subject, signer=sbom_signer), self.assertRaises(StopIteration):
                     audit.proxy_sbom(ref, out, self.lock)
+            wrong_prefix = "0" if audit.OXIBELT_REVISION[0] != "0" else "1"
+            invalid_ref = ref.replace(version, f"0.11.0-build.{wrong_prefix}{audit.OXIBELT_REVISION[1:8]}")
+            with self.assertRaisesRegex(ValueError, "suffix does not match"):
+                audit.proxy_sbom(invalid_ref, out, self.lock)
+
+    def test_accepts_release_stamped_workspace_packages_only(self):
+        name = "oxibelt-tls-cert-compression"
+        version = "0.11.0-build.aabbccdd"
+        ref = f"urn:oxibelt:cargo:path:{name}:{version}"
+        self.inventory["components"].append({
+            "bom-ref": ref, "name": name, "type": "library", "version": version,
+            "purl": f"pkg:cargo/{name}@{version}",
+        })
+        self.inventory["dependencies"][1]["dependsOn"].append(ref)
+        self.inventory["compositions"][0]["dependencies"].append(ref)
+        entry = {"name": name, "version": "0.0.0"}
+        self.lock["package"].append(entry)
+        audit.validate_proxy_inventory(self.inventory, self.lock, release_version=version)
+        with self.assertRaisesRegex(ValueError, "outside the released lockfile"):
+            audit.validate_proxy_inventory(self.inventory, self.lock, release_version="0.11.0")
+        entry["source"] = "registry+https://github.com/rust-lang/crates.io-index"
+        with self.assertRaisesRegex(ValueError, "outside the released lockfile"):
+            audit.validate_proxy_inventory(self.inventory, self.lock, release_version=version)
 
 
 @unittest.skipUnless(os.environ.get("DOCS_MCP_TEST_LOOPBACK") == "1", "requires Docker and Skopeo")

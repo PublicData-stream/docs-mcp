@@ -1721,3 +1721,39 @@ and its English Get started partition and the signed Rust 1.100.1 release
 for `x86_64-unknown-linux-gnu`. Obtain separate approval for the reviewed
 inputs, output grants, builder profiles, and disposable upstream replays.
 The existing private ingress and migration procedure govern later enrollment.
+
+## OxiBelt release audit repair
+
+The amd64 and arm64 jobs for `2.0.0-build.5bb34dae` passed their native
+build, Compose, and restore steps. Both audits blocked publication on 17
+RustSec vulnerabilities in the pinned OxiBelt `0.10.0` lockfile and on
+signed native SBOMs that contained the strict binary without its Cargo
+dependency graph. [amd64 audit](https://github.com/PublicData-stream/docs-mcp/actions/runs/46226907075/artifacts/15297559553) · [arm64 audit](https://github.com/PublicData-stream/docs-mcp/actions/runs/46226907075/artifacts/15297713300)
+
+The local upstream patch updates the kube family and `url`, refreshes the
+Alpine OpenSSL packages after the mirror retired `3.5.9-r0`, and binds the
+compiled Cargo inventory to the strict binary in each platform SBOM.
+Cargo Audit reported zero vulnerabilities using RustSec revision
+`3eebb903ba6c`. Cargo Vet, 141 Rust admission and workflow tests, and 239
+DevOps tests passed. Cargo Deny still flags the existing `chrono`,
+`humantime`, and `rustix` entries in both the original and patched graphs.
+
+The docs-mcp audit accepts release-stamped local workspace versions from
+the verified upstream tag and compares registry package versions against
+the pinned lockfile. The locked Rust gate, 16 release-helper tests including
+both loopback cases, workflow lint, and Markdown link checks passed locally.
+On native amd64, OxiBelt source `dc6df71b` was built with the release stamp
+`0.11.0-build.dc6df71b` in two independent BuildKit builders. Both builds
+produced the exact same OCI manifest and image archive and matching
+normalized platform SBOMs. The docs-mcp verifier accepted all 302 Cargo
+components against the pinned-source lockfile.
+Trivy reported zero high or critical findings in the image and compiled
+inventory. The OxiBelt image served `/mcp` over HTTP/2 with the docs-mcp
+TLS configuration and returned `404` for `/status` against a synthetic
+upstream. The signed handoff tip `89cfbd6c` changes only test formatting
+relative to the image build revision. Its Rust admission and workflow tests
+also passed.
+
+The release overlay still selects `0.10.0`. The pin change, exact-image
+Compose and Restricted Minikube checks, and hosted native qualification on
+both architectures require an official signed OxiBelt build with the fixes.

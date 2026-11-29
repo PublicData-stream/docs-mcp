@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 from backup import sha256
 from images import APP_ROLES, DOCKER, architecture, load_native, run, write_json
 from pins import infrastructure
-from release_version import CARGO_INPUTS, cargo_digests, stage_source
+from release_version import CARGO_INPUTS, cargo_digests, parse_version, stage_source
 
 
 TRIVY = "ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
@@ -26,7 +26,7 @@ OXIBELT_REPOSITORY = "OxiBelt/OxiBelt"
 PROXY_PACKAGE = "oxibelt-dataplane-strict"
 
 
-def validate_proxy_inventory(bom, lock):
+def validate_proxy_inventory(bom, lock, *, release_version=None):
     if bom.get("bomFormat") != "CycloneDX":
         raise ValueError("proxy inventory must be CycloneDX")
     root = bom["metadata"]["component"]
@@ -60,6 +60,8 @@ def validate_proxy_inventory(bom, lock):
         proxy = proxies[0]
 
     locked = {(item["name"], item["version"]) for item in lock["package"]}
+    workspace = {item["name"] for item in lock["package"]
+                 if "source" not in item and item["version"] == "0.0.0"}
     pending = [proxy]
     visited = set()
     cargo = set()
@@ -73,7 +75,11 @@ def validate_proxy_inventory(bom, lock):
         if ref != proxy and purl.startswith("pkg:cargo/"):
             name, separator, version = urlsplit(purl).path.removeprefix("cargo/").rpartition("@")
             package = (unquote(name), unquote(version))
-            if not separator or package not in locked:
+            # OxiBelt stamps local workspace packages in the release build.
+            stamped = (release_version is not None and package[0] in workspace
+                       and package[1] == release_version
+                       and ref == f"urn:oxibelt:cargo:path:{package[0]}:{release_version}")
+            if not separator or (package not in locked and not stamped):
                 raise ValueError("proxy inventory contains a Cargo component outside the released lockfile")
             if package != (component["name"], component["version"]):
                 raise ValueError("proxy inventory contains conflicting Cargo component identities")
@@ -91,13 +97,14 @@ def validate_proxy_inventory(bom, lock):
 
 
 def proxy_sbom(ref, out, lock):
+    repository, tag = ref.split("@", 1)[0].rsplit(":", 1)
+    version = tag.removesuffix("-alpine-musl")
+    parse_version(version, revision=OXIBELT_REVISION)
     index = json.loads(subprocess.check_output(
         [*DOCKER, "buildx", "imagetools", "inspect", "--raw", ref], timeout=90))
     child, = (item for item in index["manifests"]
               if item["platform"].get("os") == "linux"
               and item["platform"].get("architecture") == architecture())
-    repository, tag = ref.split("@", 1)[0].rsplit(":", 1)
-    version = tag.removesuffix("-alpine-musl")
     native = f"{repository}@{child['digest']}"
     for subject, predicate, filename in (
         (ref, "https://slsa.dev/provenance/v1", "proxy-index-provenance.json"),
@@ -123,7 +130,7 @@ def proxy_sbom(ref, out, lock):
         )
     bom = statement["predicate"]
     write_json(out / "proxy-upstream-sbom.json", bom)
-    validate_proxy_inventory(bom, lock)
+    validate_proxy_inventory(bom, lock, release_version=version)
 
 
 def download(url, expected, path):

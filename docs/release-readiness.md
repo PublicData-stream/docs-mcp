@@ -82,9 +82,11 @@ the full pinned OxiBelt workspace lockfile. Assess infrastructure findings
 against the exact image and effective runtime profile. The audit also
 requires a signed native CycloneDX inventory from the pinned OxiBelt
 release workflow. The strict data plane application must have
-a reachable Cargo dependency graph, matching name/version entries in the
-released lockfile, and CycloneDX compositions marking dependencies complete
-for the application and each reachable Cargo component. The audit keeps
+a reachable Cargo dependency graph and CycloneDX compositions marking
+dependencies complete for the application and each reachable Cargo component.
+Package names and versions must match the pinned source lockfile. Local
+workspace packages at the `0.0.0` sentinel may report the version stamped
+from the verified upstream tag. The audit keeps
 the inventory and records why verification failed.
 [CycloneDX compositions](https://cyclonedx.org/docs/1.6/json/#compositions)
 
